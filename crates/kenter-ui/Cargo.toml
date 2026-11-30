@@ -28,6 +28,11 @@ path = "src/main.rs"
 # Development builds, debug or release, leave it off and read the source
 # tree.
 packaged = []
+# Build OpenSSL from source for the target and link it statically, instead
+# of the build machine's: what the Linux build through zig needs (it links
+# an older glibc and cannot use Debian's multiarch OpenSSL headers), and it
+# spares the user's machine a libssl of the right version.
+vendored-openssl = ["dep:openssl", "openssl/vendored"]
 
 [dependencies]
 # The SVG-skin appearance engine.
@@ -90,6 +95,9 @@ arboard = { version = "3", default-features = false }
 # where the holder chooses, not where the app guessed.
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 dotenvy = "0.15.7"
+# Only for feature `vendored-openssl`: unifies the TLS stack's OpenSSL onto
+# a vendored build.
+openssl = { version = "0.10", optional = true }
 [dev-dependencies]
 # Drive the async receive flow without standing up a window.
 tempfile = "3"

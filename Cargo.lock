@@ -3326,6 +3326,7 @@ dependencies = [
  "lopdf",
  "miniz_oxide",
  "nokhwa",
+ "openssl",
  "pelt",
  "qrcode",
  "quircs",

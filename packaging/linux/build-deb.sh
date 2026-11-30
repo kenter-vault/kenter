@@ -4,6 +4,7 @@
 #   packaging/linux/build-deb.sh                 # arm64, for a Raspberry Pi
 #   TARGET=x86_64-unknown-linux-gnu packaging/linux/build-deb.sh
 #   MAINNET=1 packaging/linux/build-deb.sh       # needs KENTER_MAINNET_MINT/_ROSTER
+#   DEB_REVISION=2 packaging/linux/build-deb.sh  # a rebuild of the same version
 #
 # Runs on Debian or Ubuntu (WSL is fine). Needs zig (pinned below):
 #   pip3 install ziglang==0.13.0
@@ -37,6 +38,9 @@ else
 fi
 
 GLIBC=${GLIBC:-2.31}
+# The Debian revision: raise it for a rebuild of the same version, so apt
+# sees an upgrade rather than the package it already has.
+DEB_REVISION=${DEB_REVISION:-1}
 
 # Pinned build tools: a different tool is a
 # different package. Installed if missing, refused if another version.
@@ -56,10 +60,10 @@ zig_found=$(python3 -m ziglang version 2>/dev/null || zig version 2>/dev/null ||
 
 TARGET_DIR=${CARGO_TARGET_DIR:-target}
 cargo zigbuild --release --locked -p kenter-node --bin kenter-node     --target "$TARGET.$GLIBC" --features "$FEATURES"
-cargo deb -p kenter-node --target "$TARGET" --no-build
+cargo deb -p kenter-node --target "$TARGET" --no-build --deb-revision "$DEB_REVISION"
 
 mkdir -p dist
-deb=$(ls -t "$TARGET_DIR/$TARGET/debian/"kenter-node_*.deb | head -1)
+deb=$(ls -t "$TARGET_DIR/$TARGET/debian/"kenter-node_*-"$DEB_REVISION"_*.deb | head -1)
 out="dist/$(basename "${deb%.deb}")-$NETWORK.deb"
 cp "$deb" "$out"
 
