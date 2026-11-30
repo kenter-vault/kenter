@@ -67,6 +67,48 @@ pub struct GetTransactionResult {
     pub result_xdr: Option<String>,
 }
 
+/// The 99th percentile of the inclusion fees the network charged over its
+/// last few dozen ledgers (`getFeeStats`), in stroops per operation.
+///
+/// These are *charged* fees. Stellar charges every transaction in a ledger
+/// the lane's clearing price, not its own bid, so on a busy lane they sit
+/// at that price and a bid only has to be above it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeeStats {
+    /// The smart-contract lane.
+    pub soroban_p99: u32,
+    /// Classic operations (payments, account creation, trustlines).
+    pub classic_p99: u32,
+}
+
+/// Read [`FeeStats`] from a `getFeeStats` reply. The RPC sends the figures
+/// as decimal strings; numbers are accepted as well.
+fn parse_fee_stats(body: &Value) -> Result<FeeStats, ClientError> {
+    let p99 = |lane: &str| -> Result<u32, ClientError> {
+        let v = body
+            .get("result")
+            .and_then(|r| r.get(lane))
+            .and_then(|l| l.get("p99"))
+            .ok_or_else(|| ClientError::Other(format!("getFeeStats: no {lane}.p99")))?;
+        let n = match v {
+            Value::String(s) => s.parse::<u64>().ok(),
+            Value::Number(n) => n.as_u64(),
+            _ => None,
+        }
+        .ok_or_else(|| ClientError::Other(format!("getFeeStats: {lane}.p99 is not a number: {v}")))?;
+        Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    };
+    Ok(FeeStats { soroban_p99: p99("sorobanInclusionFee")?, classic_p99: p99("inclusionFee")? })
+}
+
+/// The result code in a `TransactionResult` (base64 XDR), by name, such as
+/// `TxInsufficientFee`. `None` if it does not decode.
+fn result_code_name(xdr_b64: &str) -> Option<String> {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(xdr_b64).ok()?;
+    let r = stellar_xdr::curr::TransactionResult::from_xdr(bytes, Limits::none()).ok()?;
+    Some(format!("{:?}", r.result.discriminant()))
+}
+
 /// What an account holds, as Horizon reports it.
 #[derive(Debug, Clone, Default)]
 pub struct Holdings {
@@ -379,16 +421,37 @@ impl SorobanRpcClient {
             .unwrap_or("UNKNOWN")
             .to_string();
 
-        if status == "ERROR" {
-            let detail = result
-                .get("errorResultXdr")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            return Err(ClientError::TransactionFailed { status, detail });
+        match status.as_str() {
+            "ERROR" => {
+                let xdr = result.get("errorResultXdr").and_then(|v| v.as_str()).unwrap_or("");
+                let detail = match result_code_name(xdr) {
+                    Some(name) => format!("{name} ({xdr})"),
+                    None if xdr.is_empty() => "no result given".to_string(),
+                    None => xdr.to_string(),
+                };
+                return Err(ClientError::NotAccepted { status, detail });
+            }
+            // Not taken into the queue (it is full, or this account already
+            // has one waiting). Polling for it would wait out the timeout
+            // for a transaction the network never had.
+            "TRY_AGAIN_LATER" => {
+                return Err(ClientError::NotAccepted {
+                    status,
+                    detail: "the network's queue did not take it; nothing was charged".into(),
+                });
+            }
+            _ => {}
         }
 
         Ok(SendResult { hash, status })
+    }
+
+    // ── getFeeStats ──
+
+    /// What the network has recently charged for inclusion, in stroops.
+    pub async fn get_fee_stats(&self) -> Result<FeeStats, ClientError> {
+        let body = self.rpc_call("getFeeStats", serde_json::json!({})).await?;
+        parse_fee_stats(&body)
     }
 
     // ── getTransaction ──
@@ -601,6 +664,40 @@ mod tests {
 
     fn client(url: &str) -> SorobanRpcClient {
         SorobanRpcClient::new(url, "Test SDF Network ; September 2015")
+    }
+
+    /// The shape mainnet's RPC returned on 2026-11-30: strings, both lanes.
+    #[test]
+    fn fee_stats_are_read_from_both_lanes() {
+        let body = serde_json::json!({"result": {
+            "sorobanInclusionFee": {"max": "200", "min": "100", "p99": "200", "ledgerCount": 50},
+            "inclusionFee": {"max": "200", "min": "100", "p99": "150", "ledgerCount": 10},
+        }});
+        assert_eq!(
+            parse_fee_stats(&body).unwrap(),
+            FeeStats { soroban_p99: 200, classic_p99: 150 }
+        );
+        let numbers = serde_json::json!({"result": {
+            "sorobanInclusionFee": {"p99": 300}, "inclusionFee": {"p99": 100},
+        }});
+        assert_eq!(parse_fee_stats(&numbers).unwrap().soroban_p99, 300);
+    }
+
+    #[test]
+    fn fee_stats_without_a_figure_are_an_error() {
+        let body = serde_json::json!({"result": {"inclusionFee": {"p99": "100"}}});
+        assert!(parse_fee_stats(&body).is_err());
+        let body = serde_json::json!({"result": {
+            "sorobanInclusionFee": {"p99": "lots"}, "inclusionFee": {"p99": "100"},
+        }});
+        assert!(parse_fee_stats(&body).is_err());
+    }
+
+    /// The Pi's join on 2026-11-30, refused at submission.
+    #[test]
+    fn a_refused_result_is_named() {
+        assert_eq!(result_code_name("AAAAAAAXgnj////3AAAAAA==").as_deref(), Some("TxInsufficientFee"));
+        assert_eq!(result_code_name("not xdr"), None);
     }
 
     #[test]

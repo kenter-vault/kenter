@@ -80,7 +80,9 @@ the unused part.
 
 | Constant | Value | Meaning |
 |---|---|---|
-| `BASE_FEE` | 100 | Inclusion fee, stroops |
+| `BASE_FEE` | 100 | The network's minimum inclusion fee; only in the envelope that is simulated |
+| `MIN_INCLUSION_BID` (pub) | 10,000 | Least inclusion fee a sent transaction bids, stroops |
+| `DEFAULT_MAX_INCLUSION_FEE` (pub) | 1,000,000 | Most it bids by default (`with_max_inclusion_fee`) |
 | `COSIGN_LEDGERS` | 60 | Life of a co-signer's auth entry |
 | `CLAIM_ENTRY_BYTES` (pub) | 300 | Bytes per claim entry (260 measured, rounded up) |
 | `CLAIM_ENTRY_INSTRUCTIONS` (pub) | 40,000 | Instructions per entry already in the list (about 34,000 measured) |

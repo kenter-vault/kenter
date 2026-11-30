@@ -67,16 +67,24 @@ cached sequence number, a resource-fee ceiling, and one `SorobanRpcClient`. A
 state-changing call runs six steps:
 
 1. **build** — assemble an `InvokeHostFunctionOp` (contract id + function symbol +
-   `ScVal` args) into an unsigned `Transaction` at `seq + 1`, base fee 100.
+   `ScVal` args) into an unsigned `Transaction` at `seq + 1`, fee 100 (for
+   simulation only).
 2. **simulate** — `simulateTransaction` returns the footprint, `minResourceFee`,
    and the authorization entries.
 3. **assemble** — check every auth entry (only the source's own are accepted),
-   attach `sorobanTransactionData`, and set the fee to `base + resource`. A
+   attach `sorobanTransactionData`, and set the fee to `inclusion bid +
+   resource`. The bid is ten times the contract lane's recent p99 from
+   `getFeeStats`, at least `MIN_INCLUSION_BID` (also when the figures can't
+   be read) and at most the builder's cap. The network charges each ledger's
+   clearing price, not the bid, so bidding high costs nothing extra; bidding
+   the bare minimum is refused when the lane is busy. Classic transactions
+   bid the same way from the classic lane's figures. A
    resource fee above the ceiling (`DEFAULT_MAX_RESOURCE_FEE`, 5 XLM, unless
    the caller set another) is refused with `FeeTooHigh`.
 4. **sign** — hash `SHA256(network_id ‖ ENVELOPE_TYPE_TX ‖ tx_xdr)`, Ed25519-sign,
    attach the decorated signature.
-5. **send** — `sendTransaction`; `ERROR` fails fast with the `errorResultXdr`.
+5. **send** — `sendTransaction`; `ERROR` and `TRY_AGAIN_LATER` fail fast with
+   `NotAccepted` (nothing was charged), naming the result code.
 6. **poll** — `getTransaction` every 2 s until `SUCCESS`/`FAILED` or a 60 s
    timeout, then `sequence += 1`.
 

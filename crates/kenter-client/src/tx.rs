@@ -22,7 +22,38 @@ use crate::error::ClientError;
 use crate::rpc::SorobanRpcClient;
 use kenter_crypto::keypair::StellarKeypair;
 
+/// The network's minimum inclusion fee per operation, in stroops. Only the
+/// fee in the envelope that is simulated; what is sent bids [`inclusion_bid`].
 const BASE_FEE: u32 = 100;
+
+/// The least a sent transaction bids for inclusion, in stroops (0.001 XLM).
+///
+/// A bid is not what is paid: every transaction in a ledger is charged that
+/// lane's clearing price, so bidding above it costs nothing extra. Bidding
+/// the bare 100 does: when the smart-contract lane is full its price is
+/// higher, and the transaction is refused (`txINSUFFICIENT_FEE`) or waits
+/// in the queue until it is dropped. Mainnet's contract lane cleared at 200
+/// on 2026-11-30, and a node's join was refused at 100.
+pub const MIN_INCLUSION_BID: u32 = 10_000;
+
+/// How far above the recent 99th percentile a transaction bids, so that a
+/// price rising between the read and the next ledger still clears.
+const BID_OVER_P99: u32 = 10;
+
+/// The most a transaction bids for inclusion by default, in stroops
+/// (0.1 XLM). A guard against a congested lane, and against an RPC that
+/// reports absurd figures.
+pub const DEFAULT_MAX_INCLUSION_FEE: u32 = 1_000_000;
+
+/// The inclusion fee to bid: ten times the recent 99th percentile, at least
+/// [`MIN_INCLUSION_BID`] (also when the figures could not be read), and at
+/// most `cap`. Never below the network minimum.
+pub fn inclusion_bid(p99: Option<u32>, cap: u32) -> u32 {
+    p99.map_or(0, |p| p.saturating_mul(BID_OVER_P99))
+        .max(MIN_INCLUSION_BID)
+        .min(cap)
+        .max(BASE_FEE)
+}
 
 /// How many ledgers a co-signer's authorization stays valid after the
 /// simulation that produced it: about five minutes, enough to re-simulate,
@@ -121,6 +152,8 @@ pub struct TxBuilder {
     sequence: i64,
     /// The largest resource fee this builder will sign for, in stroops.
     max_resource_fee: u64,
+    /// The largest inclusion fee it will bid, in stroops per operation.
+    max_inclusion_fee: u32,
 }
 
 pub struct InvokeResult {
@@ -138,6 +171,7 @@ impl TxBuilder {
             source_address,
             sequence: 0,
             max_resource_fee: DEFAULT_MAX_RESOURCE_FEE,
+            max_inclusion_fee: DEFAULT_MAX_INCLUSION_FEE,
         }
     }
 
@@ -160,6 +194,7 @@ impl TxBuilder {
             source_address: source_address.to_string(),
             sequence: 0,
             max_resource_fee: DEFAULT_MAX_RESOURCE_FEE,
+            max_inclusion_fee: DEFAULT_MAX_INCLUSION_FEE,
         }
     }
 
@@ -175,6 +210,29 @@ impl TxBuilder {
 
     pub fn max_resource_fee(&self) -> u64 {
         self.max_resource_fee
+    }
+
+    /// Raise or lower the ceiling on the inclusion fee this builder bids.
+    pub fn with_max_inclusion_fee(mut self, stroops: u32) -> Self {
+        self.max_inclusion_fee = stroops;
+        self
+    }
+
+    /// The inclusion fee to bid now, from the network's recent figures for
+    /// the contract lane (`soroban`) or the classic one. If they cannot be
+    /// read the bid is [`MIN_INCLUSION_BID`]: a failed read must not stop a
+    /// transaction, and that is still well above a normal price.
+    async fn inclusion_fee(&self, soroban: bool) -> u32 {
+        let p99 = match self.rpc.get_fee_stats().await {
+            Ok(s) => Some(if soroban { s.soroban_p99 } else { s.classic_p99 }),
+            Err(e) => {
+                debug!("fee stats unavailable, bidding the floor: {e}");
+                None
+            }
+        };
+        let bid = inclusion_bid(p99, self.max_inclusion_fee);
+        debug!(soroban, ?p99, bid, "inclusion bid");
+        bid
     }
 
     pub fn rpc(&self) -> &SorobanRpcClient {
@@ -358,7 +416,8 @@ impl TxBuilder {
         let sim = with_instruction_slack(&sim)?;
 
         // 3. Assemble: attach sorobanTransactionData + auth + updated fee
-        let assembled = self.assemble_transaction(tx, &sim)?;
+        let inclusion = self.inclusion_fee(true).await;
+        let assembled = self.assemble_transaction(tx, &sim, inclusion)?;
 
         // 4. Sign
         let signed_xdr = self.sign_transaction(&assembled)?;
@@ -510,7 +569,8 @@ impl TxBuilder {
         } else {
             with_contention_margin(&sim, margin)?
         };
-        let assembled = self.assemble_transaction(tx, &sim)?;
+        let inclusion = self.inclusion_fee(true).await;
+        let assembled = self.assemble_transaction(tx, &sim, inclusion)?;
         let signed_xdr = self.sign_transaction(&assembled)?;
         let send_result = self.rpc.send_transaction(&signed_xdr).await?;
         let tx_result = self.rpc.poll_transaction(&send_result.hash, TX_TIMEOUT).await?;
@@ -721,9 +781,11 @@ impl TxBuilder {
         }
         let source_pub = StellarPublic::from_string(&self.source_address)
             .map_err(|e| ClientError::InvalidAddress(format!("{e}")))?;
+        // One operation, so the fee is one operation's bid.
+        let fee = self.inclusion_fee(false).await;
         let tx = Transaction {
             source_account: MuxedAccount::Ed25519(Uint256(source_pub.0)),
-            fee: BASE_FEE,
+            fee,
             seq_num: SequenceNumber(self.sequence + 1),
             cond: Self::time_bounds(),
             memo: Memo::None,
@@ -947,10 +1009,13 @@ impl TxBuilder {
         Ok(())
     }
 
+    /// `inclusion` is the inclusion fee to bid ([`Self::inclusion_fee`]);
+    /// the transaction's fee is that plus the simulated resource fee.
     fn assemble_transaction(
         &self,
         mut tx: Transaction,
         sim: &crate::rpc::SimulateResult,
+        inclusion: u32,
     ) -> Result<Transaction, ClientError> {
         // Parse sorobanTransactionData
         let soroban_data_bytes = base64::engine::general_purpose::STANDARD
@@ -965,7 +1030,7 @@ impl TxBuilder {
         let committed = soroban_data.resource_fee;
         tx.ext = TransactionExt::V1(soroban_data);
 
-        // Update fee: base_fee + resource_fee, but only up to what this
+        // Update fee: inclusion bid + resource_fee, but only up to what this
         // client agreed to sign. The figure is the RPC's, not ours.
         let asked = sim.min_resource_fee;
         if asked > self.max_resource_fee {
@@ -990,7 +1055,7 @@ impl TxBuilder {
         // one and sail past a check it never really passed.
         let fee = u32::try_from(asked)
             .ok()
-            .and_then(|f| BASE_FEE.checked_add(f))
+            .and_then(|f| inclusion.checked_add(f))
             .ok_or_else(|| ClientError::Other(format!(
                 "resource fee {asked} does not fit in a transaction fee field"
             )))?;
@@ -1735,5 +1800,34 @@ mod contention_tests {
         assert_eq!(d.resources.instructions, 2_200_000);
         assert_eq!(d.resource_fee, 100_000 + 200_000 * 3 / 10_000 + 1);
         assert_eq!(out.min_resource_fee, d.resource_fee as u64, "declared and signed agree");
+    }
+}
+
+#[cfg(test)]
+mod bid_tests {
+    use super::*;
+
+    /// Mainnet on 2026-11-30: the contract lane cleared at 200, and a bid of
+    /// 100 was refused. Ten times p99 clears it with room.
+    #[test]
+    fn a_busy_lane_is_outbid() {
+        assert_eq!(inclusion_bid(Some(200), DEFAULT_MAX_INCLUSION_FEE), MIN_INCLUSION_BID);
+        assert_eq!(inclusion_bid(Some(5_000), DEFAULT_MAX_INCLUSION_FEE), 50_000);
+    }
+
+    #[test]
+    fn the_floor_holds_when_the_figures_are_missing_or_quiet() {
+        assert_eq!(inclusion_bid(None, DEFAULT_MAX_INCLUSION_FEE), MIN_INCLUSION_BID);
+        assert_eq!(inclusion_bid(Some(0), DEFAULT_MAX_INCLUSION_FEE), MIN_INCLUSION_BID);
+        assert_eq!(inclusion_bid(Some(100), DEFAULT_MAX_INCLUSION_FEE), MIN_INCLUSION_BID);
+    }
+
+    /// An RPC reporting absurd figures cannot make the builder bid them.
+    #[test]
+    fn the_cap_bounds_the_bid() {
+        assert_eq!(inclusion_bid(Some(u32::MAX), DEFAULT_MAX_INCLUSION_FEE), DEFAULT_MAX_INCLUSION_FEE);
+        assert_eq!(inclusion_bid(Some(1_000), 5_000), 5_000);
+        // A cap below the network minimum still bids the minimum.
+        assert_eq!(inclusion_bid(Some(1_000), 10), BASE_FEE);
     }
 }

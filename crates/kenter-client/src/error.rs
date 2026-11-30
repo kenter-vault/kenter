@@ -14,6 +14,12 @@ pub enum ClientError {
     #[error("transaction failed: {status} — {detail}")]
     TransactionFailed { status: String, detail: String },
 
+    /// The network refused the transaction at submission (`sendTransaction`
+    /// answered `ERROR` or `TRY_AGAIN_LATER`). Nothing was included, so no
+    /// fee was charged and the sequence number is unused.
+    #[error("the network did not accept the transaction: {status} — {detail}")]
+    NotAccepted { status: String, detail: String },
+
     #[error("transaction timeout after {0:?}")]
     TransactionTimeout(Duration),
 
