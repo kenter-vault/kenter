@@ -21,22 +21,34 @@ between them.
 
 ## Status
 
-**Testnet only. No independent security review. Do not put real money in
-it.**
+**Live on Stellar mainnet since 2026-11-27. Not independently audited — treat
+it as early software and use small amounts.**
 
 The protocol, the contracts, the printing network and a desktop wallet are
-built. The whole loop (deposit, print across live nodes, hand over, accept
-through the receive gates, redeem) runs end to end against Stellar testnet,
-with home nodes on Linux, Windows and a Raspberry Pi.
+built, and the whole loop (deposit, print across live node pairs, hand over,
+accept through the receive gates, redeem) runs end to end on mainnet as well as
+testnet, with home nodes on Linux, Windows and a Raspberry Pi. The mainnet
+contracts are immutable and adminless: nobody, including the deployer, can
+freeze, reverse or alter a note.
+
+| Contract (mainnet) | Id |
+|---|---|
+| Mint (USDC) | `CDVTT4LOUXONH77D2TFBI7O5FNOBTPBSJXO2QQRABVB5THNVWM6NPYDX` |
+| Roster | `CDNW6RL3FU3WACLOY7TORDOTYYD46VVEOR4VHTYELDVOCCGDAWL3CLYK` |
+
+Deployed from the signed tag `contracts-v1`. Binary releases carry a signed
+`SHA256SUMS` and are reproducible from their signed git tag;
+`docs/runbook/releases.md` is how to verify one.
 
 Nobody chooses the nodes that print a note. The depositor names only its own
-two end pairs; a future drand round, verified on chain, seeds the print;
-registered node pairs claim its interior positions; and the lowest scores
-win. The wallet has no node list and no relay setting.
+two end pairs; a drand round, verified on chain, seeds the print; registered
+node pairs claim its interior positions; and the lowest scores win. The wallet
+has no node list and no relay setting.
 
-Not built: a mobile client (the wallet core compiles to WebAssembly, but only
+Still early: there is no independent security review, the live node set is
+small, and a mobile client (the wallet core compiles to WebAssembly, but only
 as a spike), hardware custody on production card silicon, and a combiner for
-node-assisted (Path A) redemption.
+node-assisted (Path A) redemption are not yet built.
 
 ## Layout
 
