@@ -3226,7 +3226,7 @@ dependencies = [
 
 [[package]]
 name = "kenter-node"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "kenter-client",
@@ -3311,7 +3311,7 @@ dependencies = [
 
 [[package]]
 name = "kenter-ui"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "dotenvy",
