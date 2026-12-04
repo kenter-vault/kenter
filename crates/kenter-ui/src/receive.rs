@@ -51,7 +51,7 @@ use kenter_crypto::keypair::StellarKeypair;
 use kenter_vault::DerivingVault;
 use kenter_vault::SoftVault;
 use kenter_wallet::{
-    fmt_stroops, receive_uri, AuthAction, Authorizer, ChainRead, FileStore, Gate, HeldToken, PendingReceive,
+    receive_uri, AuthAction, Authorizer, ChainRead, FileStore, Gate, HeldToken, PendingReceive,
     Policy, Prompter, SessionAuthorizer, StoreCredentials, TokenWallet, WalletError, Why,
     STATIC_RECEIVE_INDEX,
 };
@@ -485,7 +485,7 @@ async fn run(
             return;
         }
     };
-    let mut wallet = match open_wallet(net, creds) {
+    let mut wallet = match open_wallet(net, creds.clone()) {
         Ok(w) => w,
         Err(e) => {
             proxy.report(ReceiveState::Failed {
@@ -517,7 +517,21 @@ async fn run(
 
     // A tag on its own is half of getting paid. Keep going.
     if let ReceiveState::Ready { .. } = &state {
-        watch(proxy, &mut wallet, &dir, state, cancel, POLL).await;
+        // The other listed mints, so a note in another token is checked on
+        // its own ledger whichever token is active.
+        let mut others = Vec::new();
+        for mint in net.mints().into_iter().filter(|m| *m != net.contract) {
+            let Ok(store) = FileStore::open(&dir, creds.clone()) else { continue };
+            let client =
+                MintClient::new(TxBuilder::new(net.rpc_client(), StellarKeypair::random()), mint);
+            others.push(TokenWallet::new(WalletChain::new(client), store));
+        }
+        let symbol = |held: &HeldToken| match &held.mint {
+            Some(_) => net.for_note(held).symbol(),
+            // A bearer note taken on the active mint's word, not yet bound.
+            None => net.symbol(),
+        };
+        watch_on(proxy, &mut wallet, &mut others, &symbol, &dir, state, cancel, POLL).await;
     }
 }
 
@@ -695,6 +709,66 @@ pub async fn watch<C, R, V: DerivingVault>(
     C: kenter_wallet::ChainRead,
     R: Report,
 {
+    let symbol = |_: &HeldToken| kenter_wallet::DEFAULT_SYMBOL.to_string();
+    watch_on(report, wallet, &mut [], &symbol, wallet_dir, ready, cancel, poll).await
+}
+
+/// Which wallet's ledger a container is checked against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Route {
+    /// The watching wallet's own mint, or a container that names none.
+    Main,
+    /// One of the other listed mints, by position.
+    Other(usize),
+    /// A mint this build does not list.
+    Unlisted(String),
+}
+
+/// Pick the ledger by the mint the container names.
+///
+/// The name is a hint about whom to ask and nothing more. Every gate is
+/// still that ledger's own answer about these bytes, and only passing them
+/// binds the note, so a sender who names the wrong mint gets a refusal, not
+/// a note judged by a ledger of their choosing. What the hint prevents is
+/// the opposite mistake: asking the wrong ledger about a good note, whose
+/// slot there is some other note, and refusing a real payment for good.
+fn route(bytes: &[u8], main: &str, others: &[String]) -> Route {
+    let named = kenter_crypto::container::deserialize_bearer_token(bytes)
+        .ok()
+        .and_then(|t| t.mint_binding)
+        .map(|b| kenter_client::tx::contract_address(&b.mint));
+    match named {
+        None => Route::Main,
+        Some(m) if m == main => Route::Main,
+        Some(m) => match others.iter().position(|o| *o == m) {
+            Some(i) => Route::Other(i),
+            None => Route::Unlisted(m),
+        },
+    }
+}
+
+/// [`watch`] for a build with several mints.
+///
+/// `wallet` is the active token's and carries the vault. `others` are the
+/// rest of the listed mints over the same store; the gates need no vault.
+/// Each file is checked on the ledger its container names ([`route`]).
+/// `symbol` gives the prefix a received note's amount is shown with.
+#[allow(clippy::too_many_arguments)]
+pub async fn watch_on<C, R, V: DerivingVault>(
+    report: &R,
+    wallet: &mut TokenWallet<C, FileStore, V>,
+    others: &mut [TokenWallet<C, FileStore>],
+    symbol: &dyn Fn(&HeldToken) -> String,
+    wallet_dir: &Path,
+    ready: ReceiveState,
+    cancel: Arc<AtomicBool>,
+    poll: Duration,
+) where
+    C: kenter_wallet::ChainRead,
+    R: Report,
+{
+    let main_mint = wallet.chain().mint_id();
+    let other_mints: Vec<String> = others.iter().map(|w| w.chain().mint_id()).collect();
     let inbox = inbox_dir(wallet_dir);
     let mut stable: HashMap<PathBuf, (u64, Option<SystemTime>)> = HashMap::new();
     let mut note: Option<String> = None;
@@ -731,10 +805,22 @@ pub async fn watch<C, R, V: DerivingVault>(
             // live owner commitment against every index it can open
             // including tags a previous note already
             // consumed.
-            match wallet.complete_receive(bytes.clone(), unix_now()).await {
+            let to = route(&bytes, &main_mint, &other_mints);
+            let outcome = match &to {
+                Route::Main => wallet.complete_receive(bytes.clone(), unix_now()).await,
+                Route::Other(i) => others[*i].complete_receive(bytes.clone(), unix_now()).await,
+                Route::Unlisted(mint) => Err(WalletError::ReceiveGate {
+                    gate: Gate::Ledger,
+                    detail: format!(
+                        "this note is on mint {mint}, which this version does not list"
+                    ),
+                    retryable: false,
+                }),
+            };
+            match outcome {
                 Ok(held) => {
                     file_away(&inbox, &path, "accepted");
-                    report.report(received(&held));
+                    report.report(received(&held, &symbol(&held)));
                     return;
                 }
                 // A bearer note is not a refusal. It has no owner pointer and
@@ -748,12 +834,23 @@ pub async fn watch<C, R, V: DerivingVault>(
                     gate,
                     detail,
                 }) if detail.contains("not in spend mode") => {
-                    match wallet.import(bytes, unix_now()).await {
-                        Ok(held) => {
+                    // Imported unbound, as ever: the next sweep binds it
+                    // to the mint that confirms it.
+                    let imported = match &to {
+                        Route::Other(i) => others[*i].import(bytes, unix_now()).await,
+                        _ => wallet.import(bytes, unix_now()).await,
+                    };
+                    match imported {
+                        Ok(mut held) => {
                             file_away(&inbox, &path, "accepted");
+                            // Not stored: only so the amount is shown in the
+                            // token of the ledger that just vouched for it.
+                            if let Route::Other(i) = &to {
+                                held.mint = Some(other_mints[*i].clone());
+                            }
                             report.report(ReceiveState::Held {
                                 id: crate::wallet::short(&held.id),
-                                amount: fmt_stroops(held.amount),
+                                amount: kenter_wallet::fmt_amount(held.amount, &symbol(&held)),
                             });
                             return;
                         }
@@ -826,10 +923,10 @@ pub async fn watch<C, R, V: DerivingVault>(
     }
 }
 
-fn received(held: &HeldToken) -> ReceiveState {
+fn received(held: &HeldToken, symbol: &str) -> ReceiveState {
     ReceiveState::Received {
         id: crate::wallet::short(&held.id),
-        amount: fmt_stroops(held.amount),
+        amount: kenter_wallet::fmt_amount(held.amount, symbol),
         // Bound by the core to whichever index the ledger said owns it, so
         // this is read off the token rather than assumed by the caller.
         index: held.owner_index.unwrap_or_default(),
@@ -1755,5 +1852,43 @@ mod tests {
         let also = std::fs::read_to_string(inbox.join("accepted").join("same.symtoken.1")).unwrap();
         assert_eq!(kept, "first");
         assert_eq!(also, "second");
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::{route, Route};
+    use crate::deposit::tests_support::{token_bytes, token_bytes_on};
+    use kenter_client::tx::contract_address;
+
+    fn mints() -> (String, Vec<String>) {
+        (contract_address(&[1; 32]), vec![contract_address(&[2; 32]), contract_address(&[3; 32])])
+    }
+
+    /// A note is checked on the ledger its container names, whichever token
+    /// is active: asking another ledger about it would refuse a real payment.
+    #[test]
+    fn a_note_goes_to_the_mint_it_names() {
+        let (main, others) = mints();
+        assert_eq!(route(&token_bytes_on(1_000_000, 3, [1; 32]), &main, &others), Route::Main);
+        assert_eq!(route(&token_bytes_on(1_000_000, 3, [2; 32]), &main, &others), Route::Other(0));
+        assert_eq!(route(&token_bytes_on(1_000_000, 3, [3; 32]), &main, &others), Route::Other(1));
+    }
+
+    #[test]
+    fn a_mint_this_build_does_not_list_is_refused_by_name() {
+        let (main, others) = mints();
+        assert_eq!(
+            route(&token_bytes_on(1_000_000, 3, [9; 32]), &main, &others),
+            Route::Unlisted(contract_address(&[9; 32]))
+        );
+    }
+
+    /// No name, or bytes that do not parse, go where they always went.
+    #[test]
+    fn a_note_naming_no_mint_goes_to_the_watching_wallet() {
+        let (main, others) = mints();
+        assert_eq!(route(&token_bytes(1_000_000, 3), &main, &others), Route::Main);
+        assert_eq!(route(b"not a container", &main, &others), Route::Main);
     }
 }

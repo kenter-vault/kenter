@@ -1591,6 +1591,32 @@ fn a_claim_with_no_ledger_record_is_stripped() {
     });
 }
 
+/// A note bound to another mint is not judged by this one. This ledger's
+/// slot of the same number names some other owner, and believing it would
+/// strip a claim that holds on the note's own mint.
+#[test]
+fn a_note_on_another_mint_keeps_its_claim() {
+    pollster::block_on(async {
+        // Mint A's slot names an owner this wallet cannot open.
+        let mut w = owned_setup(4, [0xBB; 32], Some([0xCC; 32]));
+        let mut held = w.store().all().await.unwrap().remove(0);
+        w.forget(&held.id).await.unwrap();
+        held.mint = Some(MINT_B.to_string());
+        let mut store = MemoryStore::new();
+        store.put(held).await.unwrap();
+        let (chain, _, vault) = (w.chain(), (), MockVault::new());
+        let chain = MockChain { statuses: chain.statuses.clone(), mint: MINT_A.to_string() };
+        let mut w = TokenWallet::with_vault(chain, store, vault);
+
+        let report = w.verify_ownership(b"pass").await.unwrap();
+        assert!(report.is_clean(), "{report:?}");
+        assert_eq!(report.unchecked, 0);
+        let back = &w.store().all().await.unwrap()[0];
+        assert_eq!(back.owner_index, Some(4));
+        assert_eq!(back.owner_commitment, Some([0xBB; 32]));
+    });
+}
+
 /// A pure bearer note claims nothing, so there is nothing to check.
 #[test]
 fn a_bearer_note_is_not_touched() {

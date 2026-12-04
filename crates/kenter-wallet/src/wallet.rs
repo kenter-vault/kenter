@@ -63,6 +63,11 @@ impl<C: ChainRead, S: Store, V> TokenWallet<C, S, V> {
     pub fn vault(&self) -> &V {
         &self.vault
     }
+    /// Give the vault back, to open another wallet with it. A card vault
+    /// is one reader, so it cannot be opened once per mint.
+    pub fn into_vault(self) -> V {
+        self.vault
+    }
 
     /// Import a received token from its container bytes.
     ///
@@ -1030,6 +1035,14 @@ impl<C: ChainRead, S: Store, V: DerivingVault> TokenWallet<C, S, V> {
             };
             if derived == stored {
                 report.confirmed += 1;
+                continue;
+            }
+            // Bound to another deployment: this ledger's slot of the same
+            // number is a different note, and its owner is not this note's.
+            // Stripping the claim on that answer would disown a note that
+            // is ours where it lives. Left for the wallet reading that mint,
+            // as `reconcile` and `sync` leave it.
+            if matches!(&held.mint, Some(m) if m != &self.chain.mint_id()) {
                 continue;
             }
             let Ok(on_chain) = self.chain.token_status(held.slot_id).await else {

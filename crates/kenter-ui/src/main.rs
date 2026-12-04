@@ -53,6 +53,11 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 use zeroize::Zeroizing;
 
+/// An amount in the active token, with its code.
+fn amt(stroops: u64) -> String {
+    kenter_wallet::fmt_amount(stroops, &Network::current().symbol())
+}
+
 /// Read the wallet and reconcile it, off the event loop.
 ///
 /// Each call owns its own runtime: this runs at most once every few seconds on
@@ -264,17 +269,25 @@ async fn redeem_quotes(
     to: String,
 ) -> Result<Vec<RedeemQuote>, String> {
     let (_, wallet) = open_for_pay(creds)?;
+    let active = Network::current();
     let mut out = Vec::new();
     for held in redemption::redeemable(&wallet).await? {
+        // The picker lists the active token's notes, like the billfold.
+        if !active.shows(held.mint.as_deref()) {
+            continue;
+        }
+        // Each note is quoted at its own mint's fee and in its own token.
+        let net = active.for_note(&held);
+        let symbol = net.symbol();
         // A note whose fees exceed its face cannot be redeemed, and the
         // picker leaves it out rather than offering a row that errors.
-        if let Ok(q) = redemption::quote(&held, deposit::ASSUMED_NODE_FEE, &to) {
+        if let Ok(q) = redemption::quote(&held, deposit::node_fee(net), &to) {
             out.push(RedeemQuote {
                 id: q.id,
                 short_id: q.short_id,
-                face: kenter_wallet::fmt_stroops(q.face),
-                payout: kenter_wallet::fmt_stroops(q.payout),
-                fee: kenter_wallet::fmt_stroops(q.fee),
+                face: kenter_wallet::fmt_amount(q.face, &symbol),
+                payout: kenter_wallet::fmt_amount(q.payout, &symbol),
+                fee: kenter_wallet::fmt_amount(q.fee, &symbol),
                 spend_mode: q.spend_mode,
                 to_account: q.to_account,
                 own_account: q.own_account,
@@ -290,9 +303,7 @@ async fn redeem_job(
     id: &str,
     recipient: &str,
 ) -> Result<i128, String> {
-    let net = Network::current();
-    let (_, mut wallet) = open_for_pay(creds)?;
-    let held = pay::held_token(wallet.store(), id).await?;
+    let (net, mut wallet, held) = open_for_note(creds, id).await?;
 
     let vault_path = receive::default_vault_path().ok_or("set KENTER_VAULT")?;
     let vault = kenter_vault::SoftVault::open(&vault_path).map_err(|e| e.to_string())?;
@@ -363,7 +374,33 @@ async fn submit_trustline(net: Network, credential: &[u8]) -> Result<(), String>
 fn open_for_pay(
     creds: kenter_wallet::StoreCredentials,
 ) -> Result<(std::path::PathBuf, kenter_ui::GuiWallet), String> {
-    let net = Network::current();
+    open_on(Network::current(), creds)
+}
+
+/// A note, with the network and wallet for the mint it belongs to.
+///
+/// A redemption or a spend is signed for one mint and sent to it, so it has
+/// to be the note's own, whichever token is active on screen.
+async fn open_for_note(
+    creds: kenter_wallet::StoreCredentials,
+    id: &str,
+) -> Result<(Network, kenter_ui::GuiWallet, kenter_wallet::HeldToken), String> {
+    let dir = kenter_ui::wallet::default_wallet_dir().ok_or("set KENTER_WALLET_DIR")?;
+    let held = {
+        let store =
+            kenter_wallet::FileStore::open(&dir, creds.clone()).map_err(|e| e.to_string())?;
+        pay::held_token(&store, id).await?
+    };
+    let net = Network::current().for_note(&held);
+    let (_, wallet) = open_on(net, creds)?;
+    Ok((net, wallet, held))
+}
+
+/// [`open_for_pay`] against a chosen mint.
+fn open_on(
+    net: Network,
+    creds: kenter_wallet::StoreCredentials,
+) -> Result<(std::path::PathBuf, kenter_ui::GuiWallet), String> {
     let dir = kenter_ui::wallet::default_wallet_dir().ok_or("set KENTER_WALLET_DIR")?;
     let vault_path = receive::default_vault_path().ok_or("set KENTER_VAULT")?;
     let soft = kenter_vault::SoftVault::open(&vault_path).map_err(|e| e.to_string())?;
@@ -422,9 +459,7 @@ async fn pay_job(
     dest: &std::path::Path,
     commitment: [u8; 32],
 ) -> Result<(), String> {
-    let net = Network::current();
-    let (_, mut wallet) = open_for_pay(creds)?;
-    let held = pay::held_token(wallet.store(), id).await?;
+    let (net, mut wallet, held) = open_for_note(creds, id).await?;
 
     // Staged, not saved. The bytes have to exist before the pointer moves
     // — afterwards this holder's key no longer matches the live commitment,
@@ -604,7 +639,7 @@ async fn deposit_job(
 
     DepositState::Done {
         id: kenter_ui::wallet::short(&made.id),
-        amount: kenter_wallet::fmt_stroops(made.amount),
+        amount: amt(made.amount),
     }
 }
 
@@ -1136,7 +1171,8 @@ impl App {
     /// denomination is still being chosen.
     fn show_deposit_form(&mut self, spend: bool, pairs: u16, error: Option<String>) {
         let entered = self.entry.chars().count();
-        let fee = deposit::ASSUMED_NODE_FEE;
+        // The active token's mint, so its fee.
+        let fee = deposit::node_fee(Network::current());
 
         // The holder chooses the pair count; the network chooses who serves
         // (`docs/architecture/node-selection.md`).
@@ -1153,11 +1189,9 @@ impl App {
                         // The field shows a bare number: the symbol is on
                         // the label, and a prefix in an editable field would
                         // be something the caret can be put in front of.
-                        face: kenter_wallet::fmt_stroops(amount)
-                            .trim_start_matches(kenter_wallet::DEFAULT_SYMBOL)
-                            .to_string(),
-                        redeems_for: kenter_wallet::fmt_stroops(out),
-                        fee: kenter_wallet::fmt_stroops(deposit::fees_for(pairs, fee)),
+                        face: kenter_wallet::fmt_amount(amount, ""),
+                        redeems_for: amt(out),
+                        fee: amt(deposit::fees_for(pairs, fee)),
                     }),
                     error,
                 ),
@@ -1167,7 +1201,7 @@ impl App {
                     None,
                     Some(format!(
                         "too small for {pairs} pairs - the least you can print is {}",
-                        kenter_wallet::fmt_stroops(deposit::floor(pairs, fee))
+                        amt(deposit::floor(pairs, fee))
                     )),
                 ),
             },
@@ -2646,7 +2680,7 @@ impl App {
                     .map(|h| fmt(h.spendable_native().max(0) as u64, "XLM "))
                     .unwrap_or_else(|| "none".into()),
                 asset_code: a.asset_code.clone().unwrap_or_else(|| "asset".into()),
-                asset_balance: kenter_wallet::fmt_stroops(a.asset_balance().max(0) as u64),
+                asset_balance: amt(a.asset_balance().max(0) as u64),
                 trustline: a.has_trustline(),
                 blocked_by: a.blocked_by(),
                 copied: false,
@@ -2667,7 +2701,7 @@ impl App {
                     .into_iter()
                     .map(|s| kenter_ui::StalledPrint {
                         slot_id: s.slot_id,
-                        amount: kenter_wallet::fmt_stroops(s.amount.max(0) as u64),
+                        amount: amt(s.amount.max(0) as u64),
                         progress: format!("{} of {} links confirmed", s.confirmed, s.total),
                     })
                     .collect();
@@ -2703,7 +2737,7 @@ impl App {
             match rt.block_on(account::cancel(Network::current(), &session, slot_id)) {
                 Ok(refund) => eprintln!(
                     "kenter: print {slot_id} cancelled, {} refunded",
-                    kenter_wallet::fmt_stroops(refund.max(0) as u64)
+                    amt(refund.max(0) as u64)
                 ),
                 Err(e) => eprintln!("kenter: could not cancel print {slot_id}: {e}"),
             }
@@ -2960,7 +2994,7 @@ impl App {
             let state = rt.block_on(async {
                 match redeem_job(creds, session, &id, &to).await {
                     Ok(paid) => RedeemState::Done {
-                        paid: kenter_wallet::fmt_stroops(paid.max(0) as u64),
+                        paid: amt(paid.max(0) as u64),
                         to_account: quote.to_account,
                     },
                     Err(message) => RedeemState::Failed { message },
@@ -3216,20 +3250,49 @@ impl App {
                     .map_err(|e| e.to_string())?;
                 let vault = kenter_ui::vault::GuiVault::open(custody.as_ref(), soft)
                     .map_err(|e| e.to_string())?;
-                let store = kenter_wallet::FileStore::open(&dir, creds)
-                    .map_err(|e| e.to_string())?;
-                let chain = kenter_client::WalletChain::new(kenter_client::MintClient::new(
-                    kenter_client::TxBuilder::new(
-                        net.rpc_client(),
-                        kenter_crypto::keypair::StellarKeypair::random(),
-                    ),
-                    net.contract,
-                ));
-                let mut wallet = kenter_wallet::TokenWallet::with_vault(chain, store, vault);
-                wallet
-                    .verify_ownership(&owner)
-                    .await
-                    .map_err(|e| e.to_string())
+                let chain_for = |mint: &str| {
+                    kenter_client::WalletChain::new(kenter_client::MintClient::new(
+                        kenter_client::TxBuilder::new(
+                            net.rpc_client(),
+                            kenter_crypto::keypair::StellarKeypair::random(),
+                        ),
+                        mint,
+                    ))
+                };
+                // Each mint judges its own notes and skips the others'. A
+                // restored note may not be bound yet, and an unbound one is
+                // judged by whichever mint asks first, so every mint gets to
+                // confirm and bind its notes before any claim is doubted.
+                let mints = net.mints();
+                if mints.len() > 1 {
+                    for mint in &mints {
+                        let store = kenter_wallet::FileStore::open(&dir, creds.clone())
+                            .map_err(|e| e.to_string())?;
+                        let _ = kenter_wallet::TokenWallet::new(chain_for(mint), store)
+                            .reconcile()
+                            .await;
+                    }
+                }
+                // One vault, moved from mint to mint: a card is one reader.
+                let mut vault = vault;
+                let mut total = kenter_wallet::OwnershipReport::default();
+                for mint in mints {
+                    let store = kenter_wallet::FileStore::open(&dir, creds.clone())
+                        .map_err(|e| e.to_string())?;
+                    let mut wallet =
+                        kenter_wallet::TokenWallet::with_vault(chain_for(mint), store, vault);
+                    let report =
+                        wallet.verify_ownership(&owner).await.map_err(|e| e.to_string());
+                    vault = wallet.into_vault();
+                    let report = report?;
+                    // A claim that needed no ledger is confirmed by every
+                    // mint's pass; count it once.
+                    total.confirmed = total.confirmed.max(report.confirmed);
+                    total.corrected.extend(report.corrected);
+                    total.disowned.extend(report.disowned);
+                    total.unchecked = total.unchecked.max(report.unchecked);
+                }
+                Ok(total)
             });
             let _ = proxy.send_event(UiEvent::OwnershipChecked(outcome));
         });

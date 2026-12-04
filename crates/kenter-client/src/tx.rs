@@ -1217,6 +1217,12 @@ pub fn address_xdr(stellar_address: &str) -> Result<Vec<u8>, ClientError> {
         .map_err(|e| ClientError::XdrEncode(e.to_string()))
 }
 
+/// A contract's raw 32-byte id as its `C...` address: the form a note's
+/// mint binding is compared against a configured mint in.
+pub fn contract_address(raw: &[u8; 32]) -> String {
+    stellar_strkey::Contract(*raw).to_string().as_str().to_owned()
+}
+
 pub fn address_to_scval(stellar_address: &str) -> Result<ScVal, ClientError> {
     // Detect contract address (C...) vs account address (G...)
     if stellar_address.starts_with('C') {

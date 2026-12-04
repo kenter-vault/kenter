@@ -49,6 +49,14 @@ use crate::wallet::Network;
 /// `docs/LEDGER_COSTS.md`).
 pub const ASSUMED_NODE_FEE: u64 = 25_000;
 
+/// The node fee of the network's active mint, in its token's smallest unit.
+///
+/// A listed token carries the fee its mint was deployed with. A mint the
+/// build knows nothing about gets [`ASSUMED_NODE_FEE`].
+pub fn node_fee(net: Network) -> u64 {
+    net.token().map_or(ASSUMED_NODE_FEE, |t| t.node_fee)
+}
+
 /// What a note of this size and shape will actually redeem for.
 pub fn redemption_value(amount: u64, pairs: u16, node_fee: u64) -> Option<u64> {
     amount.checked_sub(fees_for(pairs, node_fee))
@@ -238,6 +246,16 @@ pub mod tests_support {
     pub fn token_bytes(amount: u64, pairs: u16) -> Vec<u8> {
         let (token, requestor) =
             super::build(amount, pairs, rand::random(), 0).expect("build");
+        kenter_crypto::container::serialize_bearer_token(&token, &requestor).expect("serialize")
+    }
+
+    /// [`token_bytes`] for a note that names the mint it was printed on, as
+    /// a real print does.
+    pub fn token_bytes_on(amount: u64, pairs: u16, mint: [u8; 32]) -> Vec<u8> {
+        let (mut token, requestor) =
+            super::build(amount, pairs, rand::random(), 0).expect("build");
+        token.mint_binding =
+            Some(kenter_crypto::token::MintBinding { mint, pay_token: [0x70; 32] });
         kenter_crypto::container::serialize_bearer_token(&token, &requestor).expect("serialize")
     }
 }
