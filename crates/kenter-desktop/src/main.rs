@@ -87,6 +87,62 @@ fn cli_rpc(rpc_url: &str, contract: &str) -> Result<SorobanRpcClient, String> {
     Ok(cfg.rpc_client())
 }
 
+/// The mints a command reads. `--contract` naming anything but the default
+/// means that one mint; otherwise every mint the build lists.
+fn mints_for(net: &kenter_client::NetworkConfig, contract: &str) -> Vec<String> {
+    if contract != net.mint {
+        vec![contract.to_string()]
+    } else {
+        net.mints().into_iter().map(str::to_string).collect()
+    }
+}
+
+/// The mint a held note is acted on: `--contract` if it names one, else the
+/// listed mint that confirmed the note, else the default.
+fn mint_for_note(net: &kenter_client::NetworkConfig, contract: &str, held: &HeldToken) -> String {
+    match &held.mint {
+        Some(m) if contract == net.mint && net.mints().contains(&m.as_str()) => m.clone(),
+        _ => contract.to_string(),
+    }
+}
+
+/// The mint a received container is checked on: `--contract` if it names
+/// one, else the listed mint the container names, else the default.
+///
+/// The container's word only chooses which ledger is asked. The gates are
+/// still that ledger's answer about these bytes.
+fn mint_for_container(
+    net: &kenter_client::NetworkConfig,
+    contract: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
+    let named = deserialize_bearer_token(bytes)
+        .ok()
+        .and_then(|t| t.mint_binding)
+        .map(|b| kenter_client::tx::contract_address(&b.mint));
+    match named {
+        Some(m) if contract == net.mint && m != contract => {
+            if net.mints().contains(&m.as_str()) {
+                Ok(m)
+            } else if net.tokens().is_empty() {
+                // A build with one mint and no list: checked there, as ever.
+                Ok(contract.to_string())
+            } else {
+                Err(format!("this note is on mint {m}, which this version does not list"))
+            }
+        }
+        _ => Ok(contract.to_string()),
+    }
+}
+
+/// The prefix a mint's amounts are shown with: its token's code, or `$`.
+fn symbol_for(net: &kenter_client::NetworkConfig, mint: &str) -> String {
+    match net.token_of(mint) {
+        Some(t) => format!("{} ", t.code),
+        None => kenter_wallet::DEFAULT_SYMBOL.to_string(),
+    }
+}
+
 /// Where the wallet keeps its state. Explicit `--wallet` wins, then
 /// `KENTER_WALLET_DIR`, then `~/.kenter/wallet`. Unlike the vault (which demands
 /// an explicit path because it holds key material), the token store gets a
@@ -576,13 +632,19 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
 
     let rt = tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime: {e}"))?;
     rt.block_on(async move {
-        let store = open_store(&dir, None)?;
-        let rpc = cli_rpc(&rpc_url, &contract)?;
-        let mint = MintClient::new(TxBuilder::new(rpc, StellarKeypair::random()), &contract);
-        let mut wallet = TokenWallet::new(WalletChain::new(mint), store);
-
         println!("wallet: {}", dir.display());
-        let report = wallet.sync().await.map_err(|e| e.to_string())?;
+        // Each mint repairs its own notes and skips the others'.
+        let mut report = kenter_wallet::SyncReport::default();
+        for contract in mints_for(&net_default()?, &contract) {
+            let store = open_store(&dir, None)?;
+            let rpc = cli_rpc(&rpc_url, &contract)?;
+            let mint = MintClient::new(TxBuilder::new(rpc, StellarKeypair::random()), &contract);
+            let mut wallet = TokenWallet::new(WalletChain::new(mint), store);
+            let one = wallet.sync().await.map_err(|e| e.to_string())?;
+            report.bound.extend(one.bound);
+            report.spent_away.extend(one.spent_away);
+            report.returned.extend(one.returned);
+        }
         if report.is_empty() {
             println!("  up to date");
             return Ok::<(), String>(());
@@ -621,14 +683,10 @@ fn cmd_balance(args: &[String]) -> Result<(), String> {
 
     let rt = tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime: {e}"))?;
     rt.block_on(async move {
-        let store = open_store(&dir, None)?;
-        let rpc = cli_rpc(&rpc_url, &contract)?;
-        // Reads (getLedgerEntries) don't use the source account; a throwaway key
-        // satisfies the TxBuilder.
-        let mint = MintClient::new(TxBuilder::new(rpc, StellarKeypair::random()), &contract);
-        let mut wallet = TokenWallet::new(WalletChain::new(mint), store);
+        let net = net_default()?;
+        let mints = mints_for(&net, &contract);
 
-        let held = wallet.held().await.map_err(|e| e.to_string())?;
+        let held = open_store(&dir, None)?.all().await.map_err(|e| e.to_string())?;
         println!("wallet: {}", dir.display());
         if held.is_empty() {
             println!("  (no tokens held - `kenter import <file.symtoken>`)");
@@ -636,30 +694,72 @@ fn cmd_balance(args: &[String]) -> Result<(), String> {
         }
 
         println!("reconciling {} token(s) against {rpc_url}", held.len());
-        println!("  contract {contract}");
-        println!();
-        let reconciled = wallet.reconcile().await.map_err(|e| e.to_string())?;
-
-        println!("{:<14}  {:>18}  {}", "token", "amount", "status");
-        for r in &reconciled {
-            println!(
-                "{:<14}  {:>18}  {}",
-                short(&r.held.id),
-                fmt_stroops(r.held.amount),
-                status_str(r.status),
-            );
+        for mint in &mints {
+            println!("  contract {mint}");
         }
-
-        let b = Balance::from_reconciled(&reconciled);
         println!();
-        println!("  spendable : {}", fmt_stroops(b.spendable));
-        println!("  redeemed  : {}", fmt_stroops(b.redeemed));
-        println!("  unverified: {}", fmt_stroops(b.unverified));
-        if b.spent_away > 0 {
-            println!("  spent away: {}  (paid to someone else)", fmt_stroops(b.spent_away));
+        // One wallet per mint over the same store, so each note is judged
+        // by its own ledger; then one answer per note.
+        let mut readings = Vec::new();
+        for mint in &mints {
+            let store = open_store(&dir, None)?;
+            let rpc = cli_rpc(&rpc_url, mint)?;
+            // Reads (getLedgerEntries) don't use the source account; a throwaway key
+            // satisfies the TxBuilder.
+            let client = MintClient::new(TxBuilder::new(rpc, StellarKeypair::random()), mint);
+            let mut wallet = TokenWallet::new(WalletChain::new(client), store);
+            readings.push((mint.clone(), wallet.reconcile().await.map_err(|e| e.to_string())?));
         }
-        println!("  --------------------------");
-        println!("  total held: {}", fmt_stroops(b.total_held));
+        let reconciled = kenter_wallet::merge_readings(readings);
+
+        // A sum across tokens means nothing, so each mint gets its own
+        // table and totals. A note no listed mint has confirmed goes with
+        // the first.
+        for (n, mint) in mints.iter().enumerate() {
+            let rows: Vec<_> = reconciled
+                .iter()
+                .filter(|r| match &r.held.mint {
+                    Some(m) if mints.contains(m) => m == mint,
+                    _ => n == 0,
+                })
+                .cloned()
+                .collect();
+            let symbol = symbol_for(&net, mint);
+            if mints.len() > 1 {
+                if rows.is_empty() {
+                    continue;
+                }
+                match net.token_of(mint) {
+                    Some(t) => println!("{} - issued by {}", t.code, t.home_domain),
+                    None => println!("{mint}"),
+                }
+            }
+            let fmt = |v: u64| kenter_wallet::fmt_amount(v, &symbol);
+
+            println!("{:<14}  {:>18}  {}", "token", "amount", "status");
+            for r in &rows {
+                println!(
+                    "{:<14}  {:>18}  {}",
+                    short(&r.held.id),
+                    fmt(r.held.amount),
+                    status_str(r.status),
+                );
+            }
+
+            let b = Balance::from_reconciled(&rows);
+            println!();
+            println!("  spendable : {}", fmt(b.spendable));
+            println!("  redeemed  : {}", fmt(b.redeemed));
+            println!("  unverified: {}", fmt(b.unverified));
+            if b.spent_away > 0 {
+                println!("  spent away: {}  (paid to someone else)", fmt(b.spent_away));
+            }
+            println!("  --------------------------");
+            println!("  total held: {}", fmt(b.total_held));
+            if mints.len() > 1 {
+                println!();
+            }
+        }
         Ok(())
     })
 }
@@ -751,6 +851,8 @@ fn cmd_redeem(args: &[String]) -> Result<(), String> {
     rt.block_on(async move {
         let store = open_store(&dir, vault_path.clone())?;
         let held = find_held(&store, &needle).await?;
+        // A redemption is signed for one mint and sent to it: the note's own.
+        let contract = mint_for_note(&net_default()?, &contract, &held);
 
         // G1 - structural verification, offline, before anything touches the network.
         let token = held.to_bearer().map_err(|e| format!("stored bytes unusable: {e}"))?;
@@ -1250,6 +1352,23 @@ fn cmd_print_net(args: &[String]) -> Result<(), String> {
             "--rpc" => rpc_url = parse_next(args, &mut i, "--rpc")?,
             "--contract" => contract = parse_next(args, &mut i, "--contract")?,
             "--roster" => roster = parse_next(args, &mut i, "--roster")?,
+            // Print in another of the build's tokens: its mint, by code.
+            "--token" => {
+                let code = parse_next(args, &mut i, "--token")?;
+                contract = net
+                    .tokens()
+                    .iter()
+                    .find(|t| t.code.eq_ignore_ascii_case(&code))
+                    .map(|t| t.mint.to_string())
+                    .ok_or_else(|| {
+                        let listed: Vec<_> = net.tokens().iter().map(|t| t.code).collect();
+                        if listed.is_empty() {
+                            "--token: this build lists no tokens; use --contract".to_string()
+                        } else {
+                            format!("--token {code}: this build offers {}", listed.join(", "))
+                        }
+                    })?;
+            }
             "--out" => out = Some(parse_next(args, &mut i, "--out")?),
             "--denom" => {
                 denom = parse_next(args, &mut i, "--denom")?
@@ -1581,6 +1700,14 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
             Some("complete") => {
                 let path = file.ok_or("receive complete requires a <file.symtoken>")?;
                 let bytes = std::fs::read(&path).map_err(|e| format!("reading {path}: {e}"))?;
+                // Checked on the ledger the note names, among this build's.
+                let net = net_default()?;
+                let contract = mint_for_container(&net, &contract, &bytes)?;
+                let symbol = symbol_for(&net, &contract);
+                let mint = MintClient::new(
+                    TxBuilder::new(cli_rpc(&rpc_url, &contract)?, StellarKeypair::random()),
+                    &contract,
+                );
 
                 // Which index owns it is the ledger's answer, not ours: the
                 // core looks the live owner commitment up among the ones this
@@ -1606,7 +1733,10 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
                     match wallet.complete_receive(bytes.clone(), unix_now()).await {
                         Ok(held) => {
                             println!();
-                            println!("✓ payment received - {}", fmt_stroops(held.amount));
+                            println!(
+                                "✓ payment received - {}",
+                                kenter_wallet::fmt_amount(held.amount, &symbol)
+                            );
                             println!("  token       : {}", short(&held.id));
                             println!("  owner index : {}", held.owner_index.unwrap_or_default());
                             println!();

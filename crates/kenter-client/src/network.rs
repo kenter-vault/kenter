@@ -214,6 +214,9 @@ impl NetworkConfig {
             match over {
                 Some(v) if profile.contracts_overridable => Ok(v),
                 Some(v) if Some(v.as_str()) == baked => Ok(v),
+                // Another of the build's own mints: a choice among what
+                // the build already names, not a mint from outside it.
+                Some(v) if what == "mint" && profile.tokens.iter().any(|t| t.mint == v) => Ok(v),
                 Some(_) => Err(format!(
                     "{env} is set, but this {} build's {what} is fixed when it is built; \
                      unset it",
@@ -460,6 +463,24 @@ mod tests {
             assert_eq!(c.token_of(&c.mint).map(|t| t.code), Some("USDC"));
             assert!(c.token_of("CELSEWHERE").is_none());
         }
+    }
+
+    /// A mainnet build may be pointed at any mint on its own list, and at
+    /// no other.
+    #[test]
+    fn a_listed_mint_may_be_chosen_but_not_an_outside_one() {
+        const SECOND: TokenEntry = TokenEntry { code: "EURC", token: "CEURCTOKEN", mint: "CEURCMINT", ..MAINNET_TOKENS[0] };
+        const TWO: &[TokenEntry] = &[MAINNET_TOKENS[0], SECOND];
+        const LISTED: Profile =
+            Profile { mint: Some(MAINNET_TOKENS[0].mint), tokens: TWO, roster: Some("CROSTER"), ..MAINNET };
+        let pick = |mint: &str| {
+            NetworkConfig::resolve(&LISTED, Overrides { mint: Some(mint.into()), ..Default::default() })
+        };
+        let c = pick("CEURCMINT").unwrap();
+        assert_eq!(c.mint, "CEURCMINT");
+        assert_eq!(c.mints(), vec![MAINNET_TOKENS[0].mint, "CEURCMINT"]);
+        assert_eq!(c.token_of(&c.mint).map(|t| t.code), Some("EURC"));
+        assert!(pick("CEVIL").unwrap_err().contains("fixed"));
     }
 
     /// A mint that is not on the list stands alone, with no token details.
