@@ -54,6 +54,8 @@ pub mod backup;
 pub mod error;
 #[cfg(feature = "fs")]
 pub mod fsstore;
+/// One store read against several mints.
+pub mod merge;
 pub mod models;
 pub mod owner;
 /// A backup on paper: the same file, as QR symbols.
@@ -73,6 +75,7 @@ pub use authz::{
     SessionAuthorizer, Why,
 };
 pub use error::{Gate, Result, WalletError};
+pub use merge::merge_readings;
 pub use models::{
     fmt_amount, fmt_stroops, ExportKind, ExportLog, DEFAULT_SYMBOL, Balance, HeldToken, OnChainToken, PendingReceive, ReconciledToken, SyncReport,
     KnownOwner, TokenStatus, FIRST_FRESH_INDEX, STATIC_RECEIVE_INDEX, note_id, short_note_id,
