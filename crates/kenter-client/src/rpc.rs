@@ -143,6 +143,14 @@ impl Holdings {
 }
 
 /// Horizon writes balances as decimal strings with seven places.
+/// The latest ledger named by a `getHealth` reply.
+fn latest_ledger_of(body: &Value) -> Option<u32> {
+    body.get("result")?
+        .get("latestLedger")?
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+}
+
 fn parse_stroops(s: &str) -> i128 {
     let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
     let frac = format!("{frac:0<7}");
@@ -543,13 +551,17 @@ impl SorobanRpcClient {
     /// Read contract storage entries directly.
     /// `keys` are base64-encoded LedgerKey XDR.
     /// The latest ledger the RPC has closed.
+    ///
+    /// Asked through `getHealth`, not `getLatestLedger`. Both name the
+    /// sequence, but `getLatestLedger` also returns the whole ledger's
+    /// metadata (`metadataXdr`), which measured 1.7 MB on mainnet. A node
+    /// asks this every few seconds, and that came to about 30 MB a minute.
+    /// The `getHealth` reply is about 200 bytes. An RPC that is not healthy
+    /// answers `getHealth` with an error, which is an error here too.
     pub async fn get_latest_ledger(&self) -> Result<u32, ClientError> {
-        let body = self.rpc_call("getLatestLedger", serde_json::json!({})).await?;
-        body.get("result")
-            .and_then(|r| r.get("sequence"))
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32)
-            .ok_or_else(|| ClientError::Other(format!("getLatestLedger: no sequence in {body}")))
+        let body = self.rpc_call("getHealth", serde_json::json!({})).await?;
+        latest_ledger_of(&body)
+            .ok_or_else(|| ClientError::Other(format!("getHealth: no latestLedger in {body}")))
     }
 
     pub async fn get_ledger_entries(
@@ -664,6 +676,22 @@ mod tests {
 
     fn client(url: &str) -> SorobanRpcClient {
         SorobanRpcClient::new(url, "Test SDF Network ; September 2015")
+    }
+
+    /// The reply mainnet gave on 2026-12-04. `getLatestLedger` would have
+    /// carried the same sequence beside 1.7 MB of ledger metadata.
+    #[test]
+    fn the_latest_ledger_is_read_from_a_health_reply() {
+        let body: Value = serde_json::from_str(
+            r#"{"id":1,"jsonrpc":"2.0","result":{"status":"healthy","latestLedger":65820367,
+                "latestLedgerCloseTime":"1796387966","oldestLedger":65699408,
+                "oldestLedgerCloseTime":"1795783114","ledgerRetentionWindow":120960}}"#,
+        )
+        .unwrap();
+        assert_eq!(latest_ledger_of(&body), Some(65_820_367));
+        let unhealthy: Value =
+            serde_json::from_str(r#"{"id":1,"jsonrpc":"2.0","result":{"status":"unhealthy"}}"#).unwrap();
+        assert_eq!(latest_ledger_of(&unhealthy), None);
     }
 
     /// The shape mainnet's RPC returned on 2026-11-30: strings, both lanes.

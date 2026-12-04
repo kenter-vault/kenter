@@ -147,11 +147,13 @@ pub fn parse_note(
 
 /// The latest ledger the RPC has closed.
 pub async fn latest_ledger() -> Result<u32, String> {
-    let body = rpc_call("getLatestLedger", serde_json::json!({})).await?;
-    body["sequence"]
+    // `getHealth`, not `getLatestLedger`: the latter also returns the whole
+    // ledger's metadata, megabytes of it on mainnet.
+    let body = rpc_call("getHealth", serde_json::json!({})).await?;
+    body["latestLedger"]
         .as_u64()
         .map(|s| s as u32)
-        .ok_or_else(|| format!("getLatestLedger: no sequence in {body}"))
+        .ok_or_else(|| format!("getHealth: no latestLedger in {body}"))
 }
 
 /// One `FEE burned` event: a volunteer's fee destroyed instead of credited.
