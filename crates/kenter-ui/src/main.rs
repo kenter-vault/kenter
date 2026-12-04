@@ -65,8 +65,7 @@ fn load_view(creds: Option<StoreCredentials>) -> WalletView {
         Ok(rt) => rt,
         Err(e) => return WalletView::empty(&format!("runtime: {e}")),
     };
-    let net = Network::current();
-    rt.block_on(load(&dir, net.rpc, net.passphrase, net.contract, creds))
+    rt.block_on(load(&dir, Network::current(), creds))
 }
 
 /// Keep the copy beside the vault current.

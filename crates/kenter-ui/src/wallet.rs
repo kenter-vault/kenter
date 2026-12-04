@@ -13,10 +13,11 @@
 //! passphrase, and prompting for one just to look at the screen would be a bad
 //! trade. Signing operations will need it, and will ask then.
 
-use kenter_client::{MintClient, SorobanRpcClient, TxBuilder, WalletChain};
+use kenter_client::network::TokenEntry;
+use kenter_client::{MintClient, TxBuilder, WalletChain};
 use kenter_crypto::keypair::StellarKeypair;
 use kenter_wallet::{
-    fmt_stroops, Balance, FileStore, ReconciledToken, Store, StoreCredentials, TokenStatus,
+    fmt_amount, Balance, FileStore, ReconciledToken, Store, StoreCredentials, TokenStatus,
     TokenWallet,
 };
 
@@ -37,7 +38,15 @@ pub struct Network {
     pub name: &'static str,
     pub rpc: &'static str,
     pub passphrase: &'static str,
+    /// The active token's mint: the one deposits go to and the billfold
+    /// shows. The build's default mint until the holder picks another token
+    /// ([`Network::set_token`]).
     pub contract: &'static str,
+    /// Every token this build offers, the default first. Empty when the
+    /// build has a single mint whose token it knows nothing about.
+    pub tokens: &'static [TokenEntry],
+    /// The build's default mint, whichever token is active.
+    pub default_mint: &'static str,
     /// The node roster the mint checks print requests against.
     pub roster: &'static str,
     /// Where account reads go. Soroban RPC has no `getAccount`, so
@@ -58,15 +67,91 @@ fn leak(s: String) -> &'static str {
 
 impl Network {
     fn from_config(c: kenter_client::NetworkConfig, rpc_is_custom: bool) -> Network {
+        let tokens = c.tokens();
+        let default_mint = leak(c.mint);
         Network {
             name: c.profile.name,
             passphrase: c.profile.passphrase,
             rpc: leak(c.rpc),
             horizon: leak(c.horizon),
-            contract: leak(c.mint),
+            contract: default_mint,
+            tokens,
+            default_mint,
             roster: leak(c.roster),
             rpc_is_custom,
         }
+    }
+
+    /// The active token, if the build lists its mint.
+    pub fn token(&self) -> Option<&'static TokenEntry> {
+        self.token_of(self.contract)
+    }
+
+    /// The listed token a mint escrows.
+    pub fn token_of(&self, mint: &str) -> Option<&'static TokenEntry> {
+        self.tokens.iter().find(|t| t.mint == mint)
+    }
+
+    /// Every mint to read notes on, the default first.
+    pub fn mints(&self) -> Vec<&'static str> {
+        if self.tokens.is_empty() {
+            vec![self.default_mint]
+        } else {
+            self.tokens.iter().map(|t| t.mint).collect()
+        }
+    }
+
+    /// This network with `mint` as the active one. Only a listed mint or the
+    /// default: anything else would point a deposit at a mint the build never
+    /// named.
+    pub fn with_mint(mut self, mint: &str) -> Option<Network> {
+        let known = self.mints().into_iter().find(|m| *m == mint)?;
+        self.contract = known;
+        Some(self)
+    }
+
+    /// The mint a held note is acted on: the one that confirmed it, if this
+    /// build lists it, and otherwise the default.
+    pub fn for_note(self, held: &kenter_wallet::HeldToken) -> Network {
+        held.mint.as_deref().and_then(|m| self.with_mint(m)).unwrap_or(Network {
+            contract: self.default_mint,
+            ..self
+        })
+    }
+
+    /// Whether a note belongs in the active token's billfold.
+    ///
+    /// A note is shown under the mint that confirmed it. One that no listed
+    /// mint has confirmed is shown under the default token, so it is always
+    /// somewhere.
+    pub fn shows(&self, mint: Option<&str>) -> bool {
+        match mint {
+            Some(m) if self.mints().contains(&m) => m == self.contract,
+            _ => self.contract == self.default_mint,
+        }
+    }
+
+    /// The code amounts are shown in: the active token's, or `$` when the
+    /// build does not know what its one mint escrows.
+    pub fn symbol(&self) -> String {
+        match self.token() {
+            Some(t) => format!("{} ", t.code),
+            None => kenter_wallet::DEFAULT_SYMBOL.to_string(),
+        }
+    }
+
+    /// Make `code` the active token, and remember the choice.
+    pub fn set_token(code: &str) -> Result<Network, String> {
+        let net = Network::current();
+        let entry = net
+            .tokens
+            .iter()
+            .find(|t| t.code == code)
+            .ok_or_else(|| format!("this build does not offer {code}"))?;
+        let net = Network { contract: entry.mint, ..net };
+        save_setting("token", (entry.mint != net.default_mint).then_some(code))?;
+        *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = Some(net);
+        Ok(net)
     }
 
     /// Resolve the network once, at startup: the build's profile, then the
@@ -81,10 +166,14 @@ impl Network {
         let env = kenter_client::Overrides::from_env();
         let rpc_is_custom = env.rpc.is_some() || saved.is_some();
         let overrides = env.or(kenter_client::Overrides { rpc: saved, ..Default::default() });
-        let net = Network::from_config(
+        let mut net = Network::from_config(
             kenter_client::NetworkConfig::resolve(kenter_client::network::built(), overrides)?,
             rpc_is_custom,
         );
+        // The token the holder last chose, if this build still offers it.
+        if let Some(t) = saved_setting("token").and_then(|c| net.tokens.iter().find(|t| t.code == c)) {
+            net.contract = t.mint;
+        }
         *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = Some(net);
         Ok(net)
     }
@@ -154,22 +243,31 @@ fn settings_path() -> Option<std::path::PathBuf> {
 }
 
 fn saved_rpc() -> Option<String> {
-    let raw = std::fs::read(settings_path()?).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-    v.get("rpc").and_then(|r| r.as_str()).map(str::to_string).filter(|r| !r.is_empty())
+    saved_setting("rpc")
 }
 
 fn save_rpc(url: Option<&str>) -> Result<(), String> {
+    save_setting("rpc", url)
+}
+
+fn saved_setting(key: &str) -> Option<String> {
+    let raw = std::fs::read(settings_path()?).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    v.get(key).and_then(|r| r.as_str()).map(str::to_string).filter(|r| !r.is_empty())
+}
+
+/// Set one setting, or remove it for `None`, leaving the others as they are.
+fn save_setting(key: &str, value: Option<&str>) -> Result<(), String> {
     let path = settings_path().ok_or("no wallet directory to save settings in")?;
     let mut v: serde_json::Value = std::fs::read(&path)
         .ok()
         .and_then(|raw| serde_json::from_slice(&raw).ok())
         .unwrap_or_else(|| serde_json::json!({}));
-    match url {
-        Some(u) => v["rpc"] = serde_json::Value::String(u.to_string()),
+    match value {
+        Some(u) => v[key] = serde_json::Value::String(u.to_string()),
         None => {
             if let Some(o) = v.as_object_mut() {
-                o.remove("rpc");
+                o.remove(key);
             }
         }
     }
@@ -216,6 +314,7 @@ const MAX_TABS: usize = 5;
 
 fn card(
     r: &ReconciledToken,
+    symbol: &str,
     redeems_for: String,
     backup: Option<&kenter_wallet::models::BackupRecord>,
 ) -> NoteCard {
@@ -244,7 +343,7 @@ fn card(
             // `import` would display at the ledger's amount, which is
             // the one number an attacker controls.
             TokenStatus::Counterfeit => NoteState::Disputed,
-            // Bound to a mint this wallet is not pointed at. Very
+            // Bound to a mint this build does not list. Very
             // likely still live where it belongs, so it is not spent
             // and it is certainly not stalled -- the one thing it must
             // not read as is anything that invites deleting it.
@@ -260,10 +359,10 @@ fn card(
         short_id: short(&r.held.id),
         // The ledger's figure. `r.held.amount` is a local claim and is the
         // one number someone handing over a loaded wallet would edit.
-        amount: fmt_stroops(r.trusted_amount()),
+        amount: fmt_amount(r.trusted_amount(), symbol),
         claimed: r
             .claim_disputed()
-            .then(|| fmt_stroops(r.held.amount)),
+            .then(|| fmt_amount(r.held.amount, symbol)),
         redeems_for,
         spend_mode: r.held.owner_index.is_some(),
         state,
@@ -329,11 +428,13 @@ fn compartments(cards: Vec<NoteCard>) -> Vec<DenomTab> {
 /// status line saying the ledger could not be reached, because "here is what
 /// you hold, unverified" is honest and useful while "$0.0000000" would be a
 /// false statement about someone's money.
+///
+/// Every listed mint is read, one wallet per mint over the same store, and
+/// the readings merged ([`kenter_wallet::merge_readings`]), so each note is
+/// judged by its own ledger. The view then shows the active token's notes.
 pub async fn load(
     dir: &std::path::Path,
-    rpc_url: &str,
-    network_passphrase: &str,
-    contract_id: &str,
+    net: Network,
     creds: Option<StoreCredentials>,
 ) -> WalletView {
     // Q8: the store is encrypted, so there is no reading it without the seed.
@@ -343,19 +444,10 @@ pub async fn load(
     let Some(creds) = creds else {
         return WalletView::locked();
     };
-    let store = match FileStore::open(dir, creds) {
-        Ok(s) => s,
-        Err(e) => {
-            return WalletView {
-                empty_hint: format!("{e}"),
-                ..WalletView::bare("—", "billfold unavailable", "")
-            }
-        }
+    let unavailable = |e: kenter_wallet::WalletError| WalletView {
+        empty_hint: format!("{e}"),
+        ..WalletView::bare("—", "billfold unavailable", "")
     };
-
-    let rpc = SorobanRpcClient::new(rpc_url, network_passphrase);
-    let mint = MintClient::new(TxBuilder::new(rpc, StellarKeypair::random()), contract_id);
-    let mut wallet = TokenWallet::new(WalletChain::new(mint), store);
 
     // Reconcile ownership before counting anything. A token paid away is still
     // Active on the ledger, so without this the balance keeps counting money
@@ -369,15 +461,38 @@ pub async fn load(
     // person actually holds. A failure here is not fatal - it means the
     // picture may be stale, not that the tokens are gone - so it is noted and
     // the read continues.
-    let stale = wallet.sync().await.err().map(|e| e.to_string());
+    let mut stale: Option<String> = None;
+    let mut readings = Vec::new();
+    let mut offline: Option<String> = None;
+    for mint in net.mints() {
+        let store = match FileStore::open(dir, creds.clone()) {
+            Ok(s) => s,
+            Err(e) => return unavailable(e),
+        };
+        let client = MintClient::new(TxBuilder::new(net.rpc_client(), StellarKeypair::random()), mint);
+        let mut wallet = TokenWallet::new(WalletChain::new(client), store);
+        if let Err(e) = wallet.sync().await {
+            stale.get_or_insert(e.to_string());
+        }
+        match wallet.reconcile().await {
+            Ok(r) => readings.push((mint.to_string(), r)),
+            Err(e) => {
+                offline = Some(e.to_string());
+                break;
+            }
+        }
+    }
 
-    // Read before `held`, so the early returns below do not have to carry
-    // it. A failure here is not worth a banner of its own: it means the
+    // Read after the sweeps, so a note they bound is seen as bound.
+    let store = match FileStore::open(dir, creds) {
+        Ok(s) => s,
+        Err(e) => return unavailable(e),
+    };
+    // A failure here is not worth a banner of its own: it means the
     // wallet cannot say whether it is backed up, and the honest rendering of
     // that is the same warning as not being backed up.
-    let last_backup = wallet.store().last_backup().await.ok().flatten();
-
-    let held = match wallet.held().await {
+    let last_backup = store.last_backup().await.ok().flatten();
+    let held = match store.all().await {
         Ok(h) => h,
         Err(e) => {
             return WalletView {
@@ -390,77 +505,110 @@ pub async fn load(
         return WalletView::empty("run `kenter import <file.symtoken>` to add one");
     }
 
-    match wallet.reconcile().await {
-        Ok(reconciled) => {
-            let balance = Balance::from_reconciled(&reconciled);
-            let cards: Vec<NoteCard> = reconciled
-                .iter()
-                .map(|r| {
-                    // Redemption value is not derivable from the record: the
-                    // fee depends on the pair count, which lives on the
-                    // ledger entry rather than the local one. Until that is
-                    // read, the honest answer is the face value with a note
-                    // that fees come off it.
-                    card(
-                        r,
-                        format!("{} less fees", fmt_stroops(r.held.amount)),
-                        last_backup.as_ref(),
-                    )
-                })
-                .collect();
-            let count = cards.iter().filter(|c| !c.state.is_done()).count();
-            let stalled = cards
-                .iter()
-                .filter(|c| c.state == NoteState::Stalled)
-                .count();
+    if let Some(e) = offline {
+        // Offline: show what is held, and say the figure is unverified.
+        //
+        // `spent_away` and `marked_spent` are local facts — the holder
+        // told us, or a previous sync did — so they still apply with no
+        // ledger. Summing them here would reproduce the bug the online
+        // path just had: redeem a note, lose the network, and the
+        // money reappears.
+        return local_view(net, &held, last_backup.as_ref(), &e, true);
+    }
 
-            let mut subtitle = format!("{count} note{} held", if count == 1 { "" } else { "s" });
-            // What left, said out loud. The headline does not carry it, so
-            // without this a redeemed note would vanish from the screen
-            // with nothing to show it had ever been there.
-            if balance.gone() > 0 {
-                subtitle.push_str(&format!(
-                    " · {} redeemed or paid away",
-                    fmt_stroops(balance.gone())
-                ));
-            }
-            if stale.is_some() {
-                subtitle.push_str(" · ownership unchecked");
-            }
-            WalletView {
-                // What is still held — not `total_held`, which counts every
-                // record the store has ever had and so kept including notes
-                // after they were redeemed. Still not a claim that the sum
-                // is payable: most of it cannot be combined, and that is what
-                // the compartments below are for.
-                balance: fmt_stroops(balance.still_held()),
-                subtitle,
-                tabs: compartments(cards),
-                selected_tab: 0,
-                expanded: None,
-                empty_hint: String::new(),
-                locked: false,
-                loading: false,
-                stalled: (stalled > 0).then(|| {
-                    format!(
-                        "{stalled} deposit{} did not finish - the escrow is still in its slot",
-                        if stalled == 1 { "" } else { "s" }
-                    )
-                }),
-                backup: backup_line(last_backup.as_ref(), &held),
-                disputed: disputed_line(&reconciled),
-            }
-        }
-        Err(e) => {
-            // Offline: show what is held, and say the figure is unverified.
-            //
-            // `spent_away` and `marked_spent` are local facts — the holder
-            // told us, or a previous sync did — so they still apply with no
-            // ledger. Summing them here would reproduce the bug the online
-            // path just had: redeem a note, lose the network, and the
-            // money reappears.
-            local_view(&held, last_backup.as_ref(), &format!("{e}"), true)
-        }
+    let merged = kenter_wallet::merge_readings(readings);
+    reconciled_view(net, &merged, &held, last_backup.as_ref(), stale.is_some())
+}
+
+/// The billfold for the active token, from a merged reconciliation.
+///
+/// `held` is the whole store, whatever token each note is in: the backup
+/// line is about every note on this disk, not only the ones on screen.
+fn reconciled_view(
+    net: Network,
+    merged: &[ReconciledToken],
+    held: &[kenter_wallet::HeldToken],
+    last_backup: Option<&kenter_wallet::models::BackupRecord>,
+    stale: bool,
+) -> WalletView {
+    let symbol = net.symbol();
+    let (reconciled, elsewhere): (Vec<ReconciledToken>, Vec<ReconciledToken>) =
+        merged.iter().cloned().partition(|r| net.shows(r.held.mint.as_deref()));
+    let elsewhere = elsewhere
+        .iter()
+        .filter(|r| !r.held.spent_away && !r.held.marked_spent)
+        .filter(|r| !matches!(r.status, TokenStatus::Redeemed | TokenStatus::NotOurs))
+        .count();
+
+    let balance = Balance::from_reconciled(&reconciled);
+    let cards: Vec<NoteCard> = reconciled
+        .iter()
+        .map(|r| {
+            // Redemption value is not derivable from the record: the
+            // fee depends on the pair count, which lives on the
+            // ledger entry rather than the local one. Until that is
+            // read, the honest answer is the face value with a note
+            // that fees come off it.
+            card(
+                r,
+                &symbol,
+                format!("{} less fees", fmt_amount(r.held.amount, &symbol)),
+                last_backup,
+            )
+        })
+        .collect();
+    let count = cards.iter().filter(|c| !c.state.is_done()).count();
+    let stalled = cards
+        .iter()
+        .filter(|c| c.state == NoteState::Stalled)
+        .count();
+
+    let mut subtitle = format!("{count} note{} held", if count == 1 { "" } else { "s" });
+    // What left, said out loud. The headline does not carry it, so
+    // without this a redeemed note would vanish from the screen
+    // with nothing to show it had ever been there.
+    if balance.gone() > 0 {
+        subtitle.push_str(&format!(
+            " · {} redeemed or paid away",
+            fmt_amount(balance.gone(), &symbol)
+        ));
+    }
+    if stale {
+        subtitle.push_str(" · ownership unchecked");
+    }
+    subtitle.push_str(&elsewhere_note(elsewhere));
+    WalletView {
+        // What is still held — not `total_held`, which counts every
+        // record the store has ever had and so kept including notes
+        // after they were redeemed. Still not a claim that the sum
+        // is payable: most of it cannot be combined, and that is what
+        // the compartments below are for.
+        balance: fmt_amount(balance.still_held(), &symbol),
+        subtitle,
+        tabs: compartments(cards),
+        selected_tab: 0,
+        expanded: None,
+        empty_hint: String::new(),
+        locked: false,
+        loading: false,
+        stalled: (stalled > 0).then(|| {
+            format!(
+                "{stalled} deposit{} did not finish - the escrow is still in its slot",
+                if stalled == 1 { "" } else { "s" }
+            )
+        }),
+        backup: backup_line(last_backup, held),
+        disputed: disputed_line(&reconciled),
+    }
+}
+
+/// Notes held in the tokens that are not on screen. Said in the subtitle,
+/// because a billfold that shows one token must not read as all there is.
+fn elsewhere_note(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        1 => " · 1 note in another token".into(),
+        n => format!(" · {n} notes in other tokens"),
     }
 }
 
@@ -482,18 +630,25 @@ pub async fn load(
 /// note the holder paid away does not come back looking live just because
 /// the ledger has not been asked yet.
 pub fn local_view(
-    held: &[kenter_wallet::HeldToken],
+    net: Network,
+    all: &[kenter_wallet::HeldToken],
     last_backup: Option<&kenter_wallet::models::BackupRecord>,
     hint: &str,
     offline: bool,
 ) -> WalletView {
+    let symbol = net.symbol();
     let gone = |t: &kenter_wallet::HeldToken| t.spent_away || t.marked_spent;
+    // The active token's notes. `all` still feeds the backup line, which is
+    // about every note on this disk.
+    let (held, elsewhere): (Vec<_>, Vec<_>) =
+        all.iter().partition(|t| net.shows(t.mint.as_deref()));
+    let elsewhere = elsewhere.iter().filter(|t| !gone(t)).count();
     let total: u64 = held.iter().filter(|t| !gone(t)).map(|t| t.amount).sum();
     let cards: Vec<NoteCard> = held
         .iter()
         .map(|t| NoteCard {
             short_id: short(&t.id),
-            amount: fmt_stroops(t.amount),
+            amount: fmt_amount(t.amount, &symbol),
             redeems_for: "unknown offline".into(),
             spend_mode: t.owner_index.is_some(),
             state: if t.marked_spent {
@@ -512,12 +667,16 @@ pub fn local_view(
         })
         .collect();
     WalletView {
-        balance: fmt_stroops(total),
-        subtitle: if offline {
-            "unverified \u{2014} could not reach the ledger".into()
-        } else {
-            "checking against the ledger\u{2026}".into()
-        },
+        balance: fmt_amount(total, &symbol),
+        subtitle: format!(
+            "{}{}",
+            if offline {
+                "unverified \u{2014} could not reach the ledger"
+            } else {
+                "checking against the ledger\u{2026}"
+            },
+            elsewhere_note(elsewhere)
+        ),
         tabs: compartments(cards),
         selected_tab: 0,
         expanded: None,
@@ -526,7 +685,7 @@ pub fn local_view(
         // Not `loading` when offline: there is nothing still coming.
         loading: !offline,
         stalled: None,
-        backup: backup_line(last_backup, held),
+        backup: backup_line(last_backup, all),
         disputed: None,
     }
 }
@@ -541,7 +700,7 @@ pub fn load_local(dir: &std::path::Path, creds: StoreCredentials) -> Option<Wall
     rt.block_on(async {
         let held = store.all().await.ok()?;
         let last_backup = store.last_backup().await.ok().flatten();
-        Some(local_view(&held, last_backup.as_ref(), "", false))
+        Some(local_view(Network::current(), &held, last_backup.as_ref(), "", false))
     })
 }
 
@@ -696,3 +855,140 @@ mod backup_line_tests {
     }
 }
 
+
+#[cfg(test)]
+mod token_view_tests {
+    use super::*;
+    use kenter_client::network::TokenKind;
+    use kenter_wallet::testing::note;
+
+    const USDC_MINT: &str = "CUSDCMINT";
+    const EURC_MINT: &str = "CEURCMINT";
+
+    const fn entry(code: &'static str, mint: &'static str) -> TokenEntry {
+        TokenEntry {
+            code,
+            kind: TokenKind::Stablecoin,
+            issuer: "GISSUER",
+            home_domain: "circle.com",
+            token: "CTOKEN",
+            mint,
+            node_fee: 25_000,
+            decimals: 7,
+            min_note: 70_000_000,
+        }
+    }
+    const TWO: &[TokenEntry] = &[entry("USDC", USDC_MINT), entry("EURC", EURC_MINT)];
+    const ONE: &[TokenEntry] = &[entry("USDC", USDC_MINT)];
+
+    fn net(tokens: &'static [TokenEntry], active: &'static str) -> Network {
+        Network {
+            name: "mainnet",
+            rpc: "https://rpc.invalid",
+            passphrase: "test",
+            contract: active,
+            tokens,
+            default_mint: USDC_MINT,
+            roster: "CROSTER",
+            horizon: "https://horizon.invalid",
+            rpc_is_custom: false,
+        }
+    }
+
+    fn live(seed: u8, amount: u64, mint: Option<&str>) -> ReconciledToken {
+        let mut held = note(seed, amount);
+        held.mint = mint.map(str::to_string);
+        ReconciledToken { held, status: TokenStatus::Active, on_chain_amount: Some(amount as i128) }
+    }
+
+    fn view(n: Network, merged: &[ReconciledToken]) -> WalletView {
+        let held: Vec<_> = merged.iter().map(|r| r.held.clone()).collect();
+        reconciled_view(n, merged, &held, None, false)
+    }
+
+    fn ids(v: &WalletView) -> Vec<String> {
+        let mut ids: Vec<_> = v.tabs.iter().flat_map(|t| &t.notes).map(|c| c.id.clone()).collect();
+        ids.sort();
+        ids
+    }
+
+    /// The billfold is the active token's: its notes, its sum, its code.
+    #[test]
+    fn each_token_shows_its_own_notes_and_sum() {
+        let merged = [
+            live(1, 50_000_000, Some(USDC_MINT)),
+            live(2, 20_000_000, Some(EURC_MINT)),
+            live(3, 30_000_000, Some(EURC_MINT)),
+        ];
+        let usdc = view(net(TWO, USDC_MINT), &merged);
+        assert_eq!(usdc.balance, "USDC 5.0000000");
+        assert_eq!(ids(&usdc), vec![merged[0].held.id.clone()]);
+        assert!(usdc.subtitle.contains("1 note held"), "{}", usdc.subtitle);
+        assert!(usdc.subtitle.contains("2 notes in other tokens"), "{}", usdc.subtitle);
+
+        let eurc = view(net(TWO, EURC_MINT), &merged);
+        assert_eq!(eurc.balance, "EURC 5.0000000");
+        assert_eq!(ids(&eurc).len(), 2);
+        assert!(eurc.subtitle.contains("1 note in another token"), "{}", eurc.subtitle);
+    }
+
+    /// A note nothing has confirmed, or one on a mint this build does not
+    /// list, has to be somewhere: under the default token, and only there.
+    #[test]
+    fn unplaced_notes_show_under_the_default_token() {
+        let merged = [live(1, 10_000_000, None), live(2, 10_000_000, Some("CGONE"))];
+        assert_eq!(ids(&view(net(TWO, USDC_MINT), &merged)).len(), 2);
+        assert!(ids(&view(net(TWO, EURC_MINT), &merged)).is_empty());
+    }
+
+    /// One listed token: every note is shown and nothing is said about
+    /// other tokens.
+    #[test]
+    fn a_single_token_build_shows_everything() {
+        let merged = [live(1, 10_000_000, Some(USDC_MINT)), live(2, 10_000_000, None)];
+        let v = view(net(ONE, USDC_MINT), &merged);
+        assert_eq!(ids(&v).len(), 2);
+        assert_eq!(v.balance, "USDC 2.0000000");
+        assert!(!v.subtitle.contains("token"), "{}", v.subtitle);
+    }
+
+    /// A build that knows nothing about its one mint's token keeps `$`.
+    #[test]
+    fn an_unlisted_mint_keeps_the_default_symbol() {
+        let v = view(net(&[], USDC_MINT), &[live(1, 10_000_000, Some(USDC_MINT))]);
+        assert_eq!(v.balance, "$1.0000000");
+    }
+
+    /// The backup line counts every note on the disk, not only those shown.
+    #[test]
+    fn the_backup_line_covers_notes_in_every_token() {
+        let merged = [live(1, 10_000_000, Some(USDC_MINT)), live(2, 10_000_000, Some(EURC_MINT))];
+        let v = view(net(TWO, USDC_MINT), &merged);
+        assert!(v.backup.as_deref().is_some_and(|b| b.starts_with("2 notes")), "{:?}", v.backup);
+    }
+
+    #[test]
+    fn the_offline_view_follows_the_active_token_too() {
+        let mut a = note(1, 10_000_000);
+        a.mint = Some(USDC_MINT.into());
+        let mut b = note(2, 30_000_000);
+        b.mint = Some(EURC_MINT.into());
+        let v = local_view(net(TWO, EURC_MINT), &[a, b.clone()], None, "", true);
+        assert_eq!(v.balance, "EURC 3.0000000");
+        assert_eq!(ids(&v), vec![b.id]);
+        assert!(v.subtitle.contains("1 note in another token"), "{}", v.subtitle);
+    }
+
+    #[test]
+    fn only_a_listed_mint_can_be_made_active() {
+        let n = net(TWO, USDC_MINT);
+        assert_eq!(n.with_mint(EURC_MINT).map(|n| n.contract), Some(EURC_MINT));
+        assert!(n.with_mint("CEVIL").is_none());
+        // A note goes to the mint that confirmed it, else the default.
+        let mut held = note(1, 1);
+        held.mint = Some(EURC_MINT.into());
+        assert_eq!(n.for_note(&held).contract, EURC_MINT);
+        held.mint = Some("CGONE".into());
+        assert_eq!(net(TWO, EURC_MINT).for_note(&held).contract, USDC_MINT);
+    }
+}
