@@ -134,6 +134,8 @@ pub enum UiEvent {
     CardReady(Result<crate::card_setup::CardWallet, String>),
     /// A deposit moved on.
     Deposit(crate::DepositState),
+    /// The roster said how many nodes it has.
+    RosterNodes(u32),
     /// A payment moved on.
     Pay(crate::PayState),
     /// A redemption moved on.

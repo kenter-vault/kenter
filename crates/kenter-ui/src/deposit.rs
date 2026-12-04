@@ -57,6 +57,34 @@ pub fn node_fee(net: Network) -> u64 {
     net.token().map_or(ASSUMED_NODE_FEE, |t| t.node_fee)
 }
 
+/// How many nodes the roster offers the network's choice.
+///
+/// The roster's own count of selectable nodes. It is one roster for every
+/// token, so this is not a count per mint: neither contract can list who
+/// has registered pairs on a given mint. The depositor is not among them.
+///
+/// `address` is the source of the simulated read and must be a funded
+/// account.
+pub async fn roster_nodes(net: Network, address: &str) -> Result<u32, String> {
+    RosterClient::new(TxBuilder::read_only(net.rpc_client(), address), net.roster)
+        .get_node_count()
+        .await
+        .map_err(|e| format!("roster: {e}"))
+}
+
+/// Who prints the note, in words, for the deposit form.
+///
+/// `nodes` is the roster's count when it has been read.
+pub fn printed_by(chosen: u16, nodes: Option<u32>) -> String {
+    let s = if chosen == 1 { "" } else { "s" };
+    match nodes {
+        Some(n) => format!(
+            "{chosen} node{s} chosen by the network from {n} on the roster - plus you at both ends"
+        ),
+        None => format!("{chosen} node{s} chosen by the network - plus you at both ends"),
+    }
+}
+
 /// What a note of this size and shape will actually redeem for.
 pub fn redemption_value(amount: u64, pairs: u16, node_fee: u64) -> Option<u64> {
     amount.checked_sub(fees_for(pairs, node_fee))
@@ -263,6 +291,19 @@ pub mod tests_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without a roster read the line is what it always was.
+    #[test]
+    fn printed_by_names_the_roster_count_once_it_is_known() {
+        assert_eq!(
+            printed_by(1, None),
+            "1 node chosen by the network - plus you at both ends"
+        );
+        assert_eq!(
+            printed_by(3, Some(6)),
+            "3 nodes chosen by the network from 6 on the roster - plus you at both ends"
+        );
+    }
 
     #[test]
     fn amounts_parse_the_way_people_type_them() {

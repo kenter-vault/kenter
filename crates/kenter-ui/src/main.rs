@@ -903,6 +903,9 @@ struct App {
     /// shown as the holder's own or offered as a payout, because the vault's
     /// plaintext key list can be edited without the passphrase.
     account_address: Option<Result<Option<String>, String>>,
+    /// How many nodes the roster had when the deposit form last asked.
+    /// One roster serves every token, so it survives a token switch.
+    roster_nodes: Option<u32>,
     /// Seals this wallet's backup, and names which wallet it is.
     ///
     /// Held for the session beside `creds`, from the same derivation: on a
@@ -928,6 +931,7 @@ impl App {
             account: AccountView::default(),
             account_cred: None,
             account_address: None,
+            roster_nodes: None,
             backup: None,
             card_secrets: CardSecrets::default(),
             ui: Ui::build_screen(&Screen::Wallet(wallet.clone())),
@@ -1189,10 +1193,7 @@ impl App {
         // (`docs/architecture/node-selection.md`).
         let pairs = pairs.max(3);
         let chosen = pairs - 2;
-        let printer = format!(
-            "{chosen} node{} chosen by the network - plus you at both ends",
-            if chosen == 1 { "" } else { "s" },
-        );
+        let printer = deposit::printed_by(chosen, self.roster_nodes);
         let (preview, error) = match deposit::parse_amount(&self.entry) {
             Ok(amount) => match deposit::redemption_value(amount, pairs, fee) {
                 Some(out) => (
@@ -1230,6 +1231,36 @@ impl App {
                 token: Network::current().token_line(),
             },
         }));
+    }
+
+    /// Open the deposit form, empty, and ask the roster how many nodes it has.
+    fn open_deposit_form(&mut self) {
+        self.entry = Zeroizing::new(String::new());
+        self.show_deposit_form(false, 3, None);
+        self.read_roster();
+    }
+
+    /// Ask the roster for its node count, for the form's "printed by" line.
+    ///
+    /// Quiet on failure: the line reads as it did before the count existed,
+    /// and the deposit itself reports a roster it cannot reach. Skipped while
+    /// locked, because the read needs a funded source account.
+    fn read_roster(&mut self) {
+        let Ok(address) = self.verified_account() else {
+            return;
+        };
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Runtime::new() else {
+                return;
+            };
+            match rt.block_on(deposit::roster_nodes(Network::current(), &address)) {
+                Ok(n) => {
+                    let _ = proxy.send_event(UiEvent::RosterNodes(n));
+                }
+                Err(e) => eprintln!("kenter: {e}"),
+            }
+        });
     }
 
     /// Make the next listed token the active one.
@@ -1458,8 +1489,7 @@ impl App {
                 self.start_deposit(spend, pairs);
             }
             (DepositState::Done { .. } | DepositState::Failed { .. }, Action::Continue) => {
-                self.entry = Zeroizing::new(String::new());
-                self.show_deposit_form(false, 3, None);
+                self.open_deposit_form();
             }
             _ => return false,
         }
@@ -1583,10 +1613,7 @@ impl App {
         }
         match index {
             1 => self.open_account(),
-            2 => {
-                self.entry = Zeroizing::new(String::new());
-                self.show_deposit_form(false, 3, None);
-            }
+            2 => self.open_deposit_form(),
             3 => self.act(Action::Receive),
             4 => self.open_settings(),
             _ => {
@@ -4707,6 +4734,17 @@ impl ApplicationHandler<UiEvent> for App {
                     if paid {
                         self.refresh();
                     }
+                }
+            }
+
+            UiEvent::RosterNodes(n) => {
+                self.roster_nodes = Some(n);
+                if let Screen::Deposit(DepositView {
+                    state: DepositState::Form { spend, pairs, error, .. },
+                }) = &self.screen
+                {
+                    let (spend, pairs, error) = (*spend, *pairs, error.clone());
+                    self.show_deposit_form(spend, pairs, error);
                 }
             }
 
