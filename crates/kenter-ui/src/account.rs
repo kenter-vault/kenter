@@ -133,6 +133,13 @@ pub async fn read(net: Network, address: &str) -> Account {
         }
     }
 
+    // A listed token is known from the build: nothing to ask the mint.
+    if let Some(t) = net.token() {
+        account.asset_code = Some(t.code.to_string());
+        account.asset_issuer = (!t.issuer.is_empty()).then(|| t.issuer.to_string());
+        return account;
+    }
+
     // What the mint escrows needs a funded source to read, so it is asked
     // only once there is one. Until then the screen is still useful: it can
     // say how to fund the account, which is the only thing to do anyway.
@@ -146,6 +153,22 @@ pub async fn read(net: Network, address: &str) -> Account {
         }
     }
     account
+}
+
+/// Why `address` cannot be paid the network's active token, if it cannot.
+///
+/// The check before a deposit and before a redemption. A deposit from an
+/// account with no trustline has nothing to deposit, and a redemption to one
+/// traps in the contract after the holder has confirmed. `None` also when
+/// the answer is unknown: the ledger could not be read, or the token needs
+/// no trustline. The contract is the real check either way.
+pub async fn no_trustline(net: Network, address: &str) -> Option<String> {
+    let account = read(net, address).await;
+    if account.has_trustline() != Some(false) {
+        return None;
+    }
+    let code = account.asset_code.unwrap_or_else(|| "the asset".into());
+    Some(format!("{} has no {code} trustline", crate::wallet::short(address)))
 }
 
 /// Escrow sitting in a print that never finished.

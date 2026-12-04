@@ -330,6 +330,12 @@ async fn redeem_job(
             kp.stellar_address()
         ));
     }
+    // The payout is in the note's token, so the recipient needs its
+    // trustline. Asked here, on the note's own mint and before anything is
+    // signed: without one the redemption traps in the contract.
+    if let Some(why) = account::no_trustline(net, recipient).await {
+        return Err(format!("{why}, so it cannot be paid - nothing was redeemed"));
+    }
     let mut mint = kenter_client::MintClient::new(
         kenter_client::TxBuilder::new(
             net.rpc_client(),
@@ -558,6 +564,11 @@ async fn deposit_job(
         Ok(kp) => kp,
         Err(e) => return fail(e.to_string()),
     };
+    // The deposit is paid in the active token, from this account's
+    // trustline for it. Checked before an owner index is reserved.
+    if let Some(why) = account::no_trustline(net, &submitter.stellar_address()).await {
+        return fail(format!("{why} - add one in Settings, then deposit"));
+    }
     let mut store = match kenter_wallet::FileStore::open(&dir, creds) {
         Ok(s) => s,
         Err(e) => return fail(e.to_string()),
@@ -1216,8 +1227,39 @@ impl App {
                 pairs,
                 printer,
                 error,
+                token: Network::current().token_line(),
             },
         }));
+    }
+
+    /// Make the next listed token the active one.
+    ///
+    /// A mode for the whole app: the billfold, the deposit form, the account
+    /// screen and Settings all follow it. Nothing moves on the ledger.
+    fn cycle_token(&mut self) {
+        let Some(next) = Network::current().next_token() else {
+            return;
+        };
+        if let Err(e) = Network::set_token(next.code) {
+            eprintln!("kenter: could not switch token: {e}");
+            return;
+        }
+        match &self.screen {
+            Screen::Deposit(DepositView {
+                state: DepositState::Form { spend, pairs, .. },
+            }) => {
+                let (spend, pairs) = (*spend, *pairs);
+                self.show_deposit_form(spend, pairs, None);
+            }
+            Screen::Wallet(_) => {
+                // The store's notes at once, the ledger's answer after.
+                if self.creds.is_some() {
+                    self.show_local();
+                }
+                self.refresh();
+            }
+            _ => {}
+        }
     }
 
     /// Drive the pay screen. Returns true if the action belonged to it.
@@ -1396,6 +1438,7 @@ impl App {
             return false;
         };
         match (state.clone(), action) {
+            (DepositState::Form { .. }, Action::CycleToken) => self.cycle_token(),
             (DepositState::Form { spend, pairs, .. }, Action::ToggleMode) => {
                 self.show_deposit_form(!spend, pairs, None);
             }
@@ -4352,6 +4395,7 @@ impl App {
             Action::PayNote(i) => self.pay_from_card(i),
             Action::RedeemNote(i) => self.redeem_from_card(i),
             Action::SelectTab(i) => self.billfold_tab(i),
+            Action::CycleToken => self.cycle_token(),
             // Click an open card to close it: the same gesture both ways,
             // and no separate affordance to find.
             Action::ExpandNote(i) => {

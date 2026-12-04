@@ -174,6 +174,7 @@ fn screen(name: &str) -> Screen {
                 pairs: 3,
                 printer: "1 node via 127.0.0.1:8000 - plus you at both ends".into(),
                 error: None,
+                token: None,
             },
         }),
         "phrase" => Screen::Setup(SetupView {

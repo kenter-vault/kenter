@@ -140,6 +140,24 @@ impl Network {
         }
     }
 
+    /// The active token as the screens say it, or `None` when the build
+    /// does not know what its mint escrows.
+    pub fn token_line(&self) -> Option<crate::TokenLine> {
+        let t = self.token()?;
+        Some(crate::TokenLine {
+            code: t.code.to_string(),
+            issuer: t.home_domain.to_string(),
+            warning: token_warning(t),
+            switchable: self.tokens.len() > 1,
+        })
+    }
+
+    /// The token after the active one, wrapping round.
+    pub fn next_token(&self) -> Option<&'static TokenEntry> {
+        let at = self.tokens.iter().position(|t| t.mint == self.contract)?;
+        self.tokens.get((at + 1) % self.tokens.len())
+    }
+
     /// Make `code` the active token, and remember the choice.
     pub fn set_token(code: &str) -> Result<Network, String> {
         let net = Network::current();
@@ -230,6 +248,26 @@ impl Network {
     /// everywhere by being set once.
     pub fn rpc_client(&self) -> kenter_client::SorobanRpcClient {
         kenter_client::SorobanRpcClient::new(self.rpc, self.passphrase).with_horizon(self.horizon)
+    }
+}
+
+/// What a holder should know about who stands behind a token.
+///
+/// By kind, because the risk is the kind's: a currency token's issuer can
+/// freeze balances, the mint's escrow included; a custodial token is a
+/// separate company's promise to pay; the network's own asset has no issuer.
+pub fn token_warning(t: &TokenEntry) -> Option<String> {
+    use kenter_client::network::TokenKind;
+    match t.kind {
+        TokenKind::Stablecoin => Some(format!(
+            "{} can freeze {} balances, including the escrow behind these notes",
+            t.home_domain, t.code
+        )),
+        TokenKind::Custodial => Some(format!(
+            "{} is issued by {}, an independent company not affiliated with Kenter -              notes in it are worth only what that company will pay out",
+            t.code, t.home_domain
+        )),
+        TokenKind::Native => None,
     }
 }
 
@@ -444,6 +482,13 @@ pub async fn load(
     let Some(creds) = creds else {
         return WalletView::locked();
     };
+    // Every unlocked view names the active token and offers the switch,
+    // an empty billfold above all: that is where a holder with notes in
+    // another token would otherwise be told they have none.
+    WalletView { token: net.token_line(), ..load_unlocked(dir, net, creds).await }
+}
+
+async fn load_unlocked(dir: &std::path::Path, net: Network, creds: StoreCredentials) -> WalletView {
     let unavailable = |e: kenter_wallet::WalletError| WalletView {
         empty_hint: format!("{e}"),
         ..WalletView::bare("—", "billfold unavailable", "")
@@ -588,9 +633,15 @@ fn reconciled_view(
         tabs: compartments(cards),
         selected_tab: 0,
         expanded: None,
-        empty_hint: String::new(),
+        // Other tokens hold notes and this one does not: say which token
+        // is empty, so the page does not read as an empty wallet.
+        empty_hint: match net.token() {
+            Some(t) if reconciled.is_empty() => format!("none in {}", t.code),
+            _ => String::new(),
+        },
         locked: false,
         loading: false,
+        token: net.token_line(),
         stalled: (stalled > 0).then(|| {
             format!(
                 "{stalled} deposit{} did not finish - the escrow is still in its slot",
@@ -687,6 +738,7 @@ pub fn local_view(
         stalled: None,
         backup: backup_line(last_backup, all),
         disputed: None,
+        token: net.token_line(),
     }
 }
 
@@ -977,6 +1029,45 @@ mod token_view_tests {
         assert_eq!(v.balance, "EURC 3.0000000");
         assert_eq!(ids(&v), vec![b.id]);
         assert!(v.subtitle.contains("1 note in another token"), "{}", v.subtitle);
+    }
+
+    /// The switch is offered only when there is something to switch to,
+    /// and steps through the list and back to the start.
+    #[test]
+    fn the_token_switch_steps_through_the_list() {
+        let one = net(ONE, USDC_MINT);
+        assert_eq!(one.token_line().map(|t| t.switchable), Some(false));
+        assert!(net(&[], USDC_MINT).token_line().is_none());
+
+        let usdc = net(TWO, USDC_MINT);
+        let line = usdc.token_line().unwrap();
+        assert_eq!((line.code.as_str(), line.issuer.as_str(), line.switchable), ("USDC", "circle.com", true));
+        assert_eq!(usdc.next_token().map(|t| t.code), Some("EURC"));
+        assert_eq!(net(TWO, EURC_MINT).next_token().map(|t| t.code), Some("USDC"));
+    }
+
+    /// One warning per kind of token, naming the issuer by its domain.
+    #[test]
+    fn each_kind_of_token_carries_its_own_warning() {
+        let stable = token_warning(&TWO[0]).unwrap();
+        assert!(stable.contains("circle.com") && stable.contains("freeze"), "{stable}");
+
+        let custodial = token_warning(&TokenEntry {
+            code: "BTC",
+            kind: TokenKind::Custodial,
+            home_domain: "ultracapital.xyz",
+            ..TWO[0]
+        })
+        .unwrap();
+        assert!(custodial.contains("ultracapital.xyz"), "{custodial}");
+        assert!(custodial.contains("independent company not affiliated with Kenter"), "{custodial}");
+
+        let native = TokenEntry { code: "XLM", kind: TokenKind::Native, issuer: "", ..TWO[0] };
+        assert_eq!(token_warning(&native), None);
+
+        for text in [stable, custodial] {
+            assert!(!text.to_lowercase().contains("bank"), "{text}");
+        }
     }
 
     #[test]

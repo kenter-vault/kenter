@@ -229,6 +229,8 @@ pub enum Action {
     ToggleMode,
     /// Step the pair count: more pairs, more privacy, more cost.
     CyclePairs,
+    /// Make the next listed token the active one, for the whole app.
+    CycleToken,
     /// Establish the trustline the mint's asset needs.
     AddTrustline,
     /// Open the RPC server field on Settings.
@@ -653,6 +655,29 @@ pub struct NoteCard {
     pub exposure: u32,
 }
 
+/// The active token, as the billfold and the deposit form say it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TokenLine {
+    pub code: String,
+    /// The issuer's home domain; empty for the network's own asset.
+    pub issuer: String,
+    /// What the holder should know about who stands behind it.
+    pub warning: Option<String>,
+    /// Whether the build offers another token to switch to.
+    pub switchable: bool,
+}
+
+impl TokenLine {
+    /// `USDC - circle.com`, or just the code.
+    fn label(&self) -> String {
+        if self.issuer.is_empty() {
+            self.code.clone()
+        } else {
+            format!("{} - issued by {}", self.code, self.issuer)
+        }
+    }
+}
+
 /// A compartment of the billfold.
 #[derive(Debug, Clone)]
 pub struct DenomTab {
@@ -707,6 +732,8 @@ pub struct WalletView {
     /// about a note or a backup that somebody may have built to deceive
     /// them.
     pub disputed: Option<String>,
+    /// The active token, when the build knows what its mint escrows.
+    pub token: Option<TokenLine>,
 }
 
 impl WalletView {
@@ -723,6 +750,7 @@ impl WalletView {
             stalled: None,
             backup: None,
             disputed: None,
+            token: None,
         }
     }
 
@@ -800,6 +828,7 @@ impl WalletView {
             stalled: None,
             backup: None,
             disputed: None,
+            token: None,
         }
     }
 
@@ -1381,6 +1410,8 @@ pub enum DepositState {
         /// something the holder has to infer afterwards.
         printer: String,
         error: Option<String>,
+        /// The token the note will be in.
+        token: Option<TokenLine>,
     },
     Working {
         what: String,
@@ -2657,9 +2688,18 @@ fn wallet_page(
     // Accept is a place the sidebar already reaches — so a row here would be
     // three ways of saying what is already on screen. Locked is different:
     // unlocking is the only thing that can work, and nothing else is.
-    let button_row = view
-        .locked
-        .then(|| buttons_row(tree, skins, &[("Unlock", Action::Unlock, true)]));
+    //
+    // The token switch is the one exception: it changes which notes this
+    // page shows, so it is a control of the page and not a verb on a note.
+    let switch = view.token.as_ref().filter(|t| t.switchable && !view.locked);
+    let button_row = if view.locked {
+        Some(buttons_row(tree, skins, &[("Unlock", Action::Unlock, true)]))
+    } else {
+        switch.map(|t| {
+            let label = format!("Token: {}", t.code);
+            buttons_row(tree, skins, &[(label.as_str(), Action::CycleToken, false)])
+        })
+    };
 
     // The compartments. The tab bar is the at-a-glance view - counts live on
     // the tabs, so it answers "what have I got" without opening anything,
@@ -2749,6 +2789,13 @@ fn wallet_page(
     if let Some(stalled) = &view.stalled {
         // Money, so it is on the billfold and not on a card nobody opens.
         rows.push(field_row(tree, skins, "stuck", stalled));
+    }
+    if let Some(token) = view.token.as_ref().filter(|_| !view.locked) {
+        // What these notes are a claim on, and on whom.
+        rows.push(field_row(tree, skins, "token", &token.label()));
+        if let Some(warning) = &token.warning {
+            rows.push(field_row(tree, skins, "", warning));
+        }
     }
     match view.tabs.get(view.selected_tab) {
         None => rows.push(empty_row(tree, skins)),
@@ -3359,6 +3406,7 @@ fn deposit_page(
             pairs,
             printer,
             error,
+            token,
         } => {
             let head = header(
                 tree,
@@ -3397,6 +3445,12 @@ fn deposit_page(
                     .text("hint", "Enter to deposit"),
             )];
 
+            if let Some(token) = token {
+                rows.push(field_row(tree, skins, "token", &token.label()));
+                if let Some(warning) = &token.warning {
+                    rows.push(field_row(tree, skins, "", warning));
+                }
+            }
             rows.push(field_row(
                 tree,
                 skins,
@@ -3426,19 +3480,23 @@ fn deposit_page(
                 rows.push(field_row(tree, skins, "", e));
             }
             let panel = panel_of(tree, skins, &rows);
-            let buttons = buttons_row(
-                tree,
-                skins,
-                &[
-                    ("Deposit", Action::Deposit, true),
-                    (
-                        if *spend { "Make bearer" } else { "Make spend" },
-                        Action::ToggleMode,
-                        false,
-                    ),
-                    ("Pairs +", Action::CyclePairs, false),
-                ],
-            );
+            let token_label = token
+                .as_ref()
+                .filter(|t| t.switchable)
+                .map(|t| format!("Token: {}", t.code));
+            let mut actions = vec![
+                ("Deposit", Action::Deposit, true),
+                (
+                    if *spend { "Make bearer" } else { "Make spend" },
+                    Action::ToggleMode,
+                    false,
+                ),
+                ("Pairs +", Action::CyclePairs, false),
+            ];
+            if let Some(label) = &token_label {
+                actions.push((label.as_str(), Action::CycleToken, false));
+            }
+            let buttons = buttons_row(tree, skins, &actions);
             vec![head, buttons, panel]
         }
 
