@@ -19,10 +19,46 @@
 //! go. On mainnet they cannot: a wallet pointed at somebody else's mint is a
 //! wallet that deposits into it. A build made without its contracts refuses
 //! to start rather than guessing ([`NetworkConfig::resolve`]).
+//!
+//! A build may offer notes in several tokens, each with a mint of its own on
+//! the one roster ([`MAINNET_TOKENS`]). The list's first entry is the default
+//! mint, so a mainnet build needs no `KENTER_MAINNET_MINT`; one that is set
+//! must name that same mint.
 
 include!(concat!(env!("OUT_DIR"), "/relays.rs"));
 
 use crate::rpc::SorobanRpcClient;
+
+/// What stands behind a token, which decides what the wallet warns about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    /// A regulated issuer's currency token. The issuer can freeze balances.
+    Stablecoin,
+    /// A custodian's claim on an asset held elsewhere (BTC, ETH): worth what
+    /// that custodian, an independent company, will pay out for it.
+    Custodial,
+    /// The network's own asset. No issuer.
+    Native,
+}
+
+/// One token a build offers notes in, and the mint that escrows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenEntry {
+    pub code: &'static str,
+    pub kind: TokenKind,
+    /// The classic asset's issuer; empty for the native asset.
+    pub issuer: &'static str,
+    pub home_domain: &'static str,
+    /// The asset's Stellar Asset Contract.
+    pub token: &'static str,
+    pub mint: &'static str,
+    /// As the mint was deployed, in the token's smallest unit.
+    pub node_fee: u64,
+    pub decimals: u32,
+    /// The smallest sensible note, in the token's smallest unit. Advice: the
+    /// mint does not enforce it.
+    pub min_note: u64,
+}
 
 /// A network as compiled into a build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +69,11 @@ pub struct Profile {
     pub rpc: &'static str,
     /// The Horizon endpoint used when nothing overrides it.
     pub horizon: &'static str,
+    /// The default mint.
     pub mint: Option<&'static str>,
+    /// Every token the build offers, the default first. Empty when the build
+    /// has only the one mint above.
+    pub tokens: &'static [TokenEntry],
     pub roster: Option<&'static str>,
     /// Whether `KENTER_MINT` / `KENTER_ROSTER` may replace the ids above.
     pub contracts_overridable: bool,
@@ -47,6 +87,36 @@ pub struct Profile {
 pub const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 pub const MAINNET_PASSPHRASE: &str = "Public Global Stellar Network ; September 2015";
 
+/// The tokens a mainnet build offers notes in, one mint per token, the
+/// default first.
+///
+/// An entry is permanent for every build that ships with it: a mint cannot
+/// be closed, so removing one only stops new prints in it.
+pub const MAINNET_TOKENS: &[TokenEntry] = &[TokenEntry {
+    code: "USDC",
+    kind: TokenKind::Stablecoin,
+    issuer: "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
+    home_domain: "circle.com",
+    token: "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75",
+    mint: "CDVTT4LOUXONH77D2TFBI7O5FNOBTPBSJXO2QQRABVB5THNVWM6NPYDX",
+    node_fee: 25_000,
+    decimals: 7,
+    min_note: 70_000_000,
+}];
+
+/// Testnet lists none: its deployments come and go, so a testnet build has
+/// the one mint from `KENTER_TESTNET_MINT` (or `KENTER_MINT` at run time).
+pub const TESTNET_TOKENS: &[TokenEntry] = &[];
+
+/// A build's default mint: the build environment's, else the list's first.
+const fn default_mint(env: Option<&'static str>, tokens: &'static [TokenEntry]) -> Option<&'static str> {
+    match env {
+        Some(m) => Some(m),
+        None if tokens.is_empty() => None,
+        None => Some(tokens[0].mint),
+    }
+}
+
 /// Testnet. Its contracts and relays come from the build environment (or,
 /// for the contracts, `KENTER_MINT` / `KENTER_ROSTER` at run time).
 pub const TESTNET: Profile = Profile {
@@ -54,7 +124,8 @@ pub const TESTNET: Profile = Profile {
     passphrase: TESTNET_PASSPHRASE,
     rpc: "https://soroban-testnet.stellar.org",
     horizon: "https://horizon-testnet.stellar.org",
-    mint: option_env!("KENTER_TESTNET_MINT"),
+    mint: default_mint(option_env!("KENTER_TESTNET_MINT"), TESTNET_TOKENS),
+    tokens: TESTNET_TOKENS,
     roster: option_env!("KENTER_TESTNET_ROSTER"),
     contracts_overridable: true,
     relays: TESTNET_RELAYS,
@@ -70,7 +141,8 @@ pub const MAINNET: Profile = Profile {
     passphrase: MAINNET_PASSPHRASE,
     rpc: "https://rpc.ankr.com/stellar_soroban",
     horizon: "https://horizon.stellar.org",
-    mint: option_env!("KENTER_MAINNET_MINT"),
+    mint: default_mint(option_env!("KENTER_MAINNET_MINT"), MAINNET_TOKENS),
+    tokens: MAINNET_TOKENS,
     roster: option_env!("KENTER_MAINNET_ROSTER"),
     contracts_overridable: false,
     // Empty means a mainnet wallet reaches no node, which fails closed.
@@ -179,6 +251,32 @@ impl NetworkConfig {
 
     pub fn passphrase(&self) -> &'static str {
         self.profile.passphrase
+    }
+
+    /// The tokens this configuration offers, the default first.
+    ///
+    /// The build's list, unless the mint in use is not on it (a testnet
+    /// override, or a build with a single mint from its environment), in
+    /// which case there is the one mint and nothing is known about its token.
+    pub fn tokens(&self) -> &'static [TokenEntry] {
+        if self.profile.tokens.iter().any(|t| t.mint == self.mint) {
+            self.profile.tokens
+        } else {
+            &[]
+        }
+    }
+
+    /// Every mint to read, redeem and serve on, the default first.
+    pub fn mints(&self) -> Vec<&str> {
+        match self.tokens() {
+            [] => vec![self.mint.as_str()],
+            list => list.iter().map(|t| t.mint).collect(),
+        }
+    }
+
+    /// The listed token a mint escrows, if the mint is listed.
+    pub fn token_of(&self, mint: &str) -> Option<&'static TokenEntry> {
+        self.tokens().iter().find(|t| t.mint == mint)
     }
 
     /// An RPC client for this network, with its Horizon set explicitly
@@ -313,6 +411,68 @@ mod tests {
     async fn live_a_testnet_endpoint_is_refused_for_mainnet() {
         let e = check_endpoint(&MAINNET, TESTNET.rpc).await.unwrap_err();
         assert!(e.contains("not mainnet"), "{e}");
+    }
+
+    /// The list is hand-kept, so its shape is checked here: well-formed
+    /// ids, nothing listed twice, and agreement with the build environment.
+    #[test]
+    fn the_token_lists_are_well_formed() {
+        for list in [MAINNET_TOKENS, TESTNET_TOKENS] {
+            for (i, t) in list.iter().enumerate() {
+                for id in [t.token, t.mint] {
+                    assert!(stellar_strkey::Contract::from_string(id).is_ok(), "{}: {id}", t.code);
+                }
+                match t.kind {
+                    TokenKind::Native => assert!(t.issuer.is_empty(), "{}", t.code),
+                    _ => assert!(
+                        stellar_strkey::ed25519::PublicKey::from_string(t.issuer).is_ok(),
+                        "{}: {}",
+                        t.code,
+                        t.issuer
+                    ),
+                }
+                assert_ne!(t.token, t.mint, "{}", t.code);
+                assert!(t.node_fee > 0 && t.min_note > t.node_fee, "{}", t.code);
+                for other in &list[..i] {
+                    assert!(
+                        other.code != t.code && other.token != t.token && other.mint != t.mint,
+                        "{} is listed twice",
+                        t.code
+                    );
+                }
+            }
+        }
+        // A release still names the mint in its build environment (the
+        // release scripts look for it in the binary). It must be the default.
+        if let Some(env) = option_env!("KENTER_MAINNET_MINT") {
+            assert_eq!(env, MAINNET_TOKENS[0].mint);
+        }
+    }
+
+    /// A mainnet build needs no mint in its environment: the list has one.
+    #[test]
+    fn the_list_supplies_the_default_mint() {
+        const LISTED: Profile = Profile { roster: Some("CROSTER"), ..MAINNET };
+        if option_env!("KENTER_MAINNET_MINT").is_none() {
+            let c = NetworkConfig::resolve(&LISTED, Overrides::default()).unwrap();
+            assert_eq!(c.mint, MAINNET_TOKENS[0].mint);
+            assert_eq!(c.mints(), MAINNET_TOKENS.iter().map(|t| t.mint).collect::<Vec<_>>());
+            assert_eq!(c.token_of(&c.mint).map(|t| t.code), Some("USDC"));
+            assert!(c.token_of("CELSEWHERE").is_none());
+        }
+    }
+
+    /// A mint that is not on the list stands alone, with no token details.
+    #[test]
+    fn an_unlisted_mint_is_the_only_mint() {
+        let c = NetworkConfig::resolve(
+            &TESTNET,
+            Overrides { mint: Some("CM".into()), roster: Some("CR".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert!(c.tokens().is_empty());
+        assert_eq!(c.mints(), vec!["CM"]);
+        assert!(c.token_of("CM").is_none());
     }
 
     #[test]
