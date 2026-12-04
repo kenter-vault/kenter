@@ -43,6 +43,7 @@ export default withMermaid(
           text: 'Start here',
           items: [
             { text: 'What Kenter is', link: '/what-is-kenter' },
+            { text: 'Kenter and the rules', link: '/kenter-and-the-rules' },
             { text: 'Reading guide', link: '/reading-guide' },
           ],
         },
