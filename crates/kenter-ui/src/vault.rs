@@ -116,3 +116,82 @@ impl DerivingVault for GuiVault {
         }
     }
 }
+
+/// BIP85 children, from whichever custody: the private-mode secret comes
+/// this way, on the card for a card wallet.
+impl kenter_vault::Bip85 for GuiVault {
+    fn bip85_entropy(&mut self, path: &[u32], len: usize, credential: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        match self {
+            GuiVault::Soft(v) => v.bip85_entropy(path, len, credential),
+            GuiVault::Card(c) => c.bip85_entropy(path, len, credential),
+        }
+    }
+}
+
+/// Private-mode note keys, from whichever custody. A card holds spend keys
+/// only and makes no bearer notes (`NoteKeys::makes_bearer_notes`).
+impl kenter_vault::notekey::NoteKeys for GuiVault {
+    fn note_public(
+        &mut self,
+        scheme: kenter_vault::notekey::NoteScheme,
+        n: u32,
+        credential: &[u8],
+    ) -> Result<kenter_vault::notekey::NotePublic> {
+        match self {
+            GuiVault::Soft(v) => v.note_public(scheme, n, credential),
+            GuiVault::Card(c) => c.note_public(scheme, n, credential),
+        }
+    }
+
+    fn note_publics(
+        &mut self,
+        keys: &[(kenter_vault::notekey::NoteScheme, u32)],
+        credential: &[u8],
+    ) -> Result<Vec<kenter_vault::notekey::NotePublic>> {
+        match self {
+            GuiVault::Soft(v) => v.note_publics(keys, credential),
+            GuiVault::Card(c) => c.note_publics(keys, credential),
+        }
+    }
+
+    fn spend_account(&mut self, credential: &[u8]) -> Result<kenter_vault::notekey::SpendAccount> {
+        match self {
+            GuiVault::Soft(v) => v.spend_account(credential),
+            GuiVault::Card(c) => c.spend_account(credential),
+        }
+    }
+
+    fn makes_bearer_notes(&self) -> bool {
+        match self {
+            GuiVault::Soft(v) => v.makes_bearer_notes(),
+            GuiVault::Card(c) => c.makes_bearer_notes(),
+        }
+    }
+
+    fn sign_note(
+        &mut self,
+        scheme: kenter_vault::notekey::NoteScheme,
+        n: u32,
+        message: &[u8; 32],
+        credential: &[u8],
+    ) -> Result<[u8; 64]> {
+        match self {
+            GuiVault::Soft(v) => v.sign_note(scheme, n, message, credential),
+            GuiVault::Card(c) => c.sign_note(scheme, n, message, credential),
+        }
+    }
+
+    fn export_note_key(&mut self, n: u32, credential: &[u8]) -> Result<kenter_vault::notekey::NoteSecret> {
+        match self {
+            GuiVault::Soft(v) => v.export_note_key(n, credential),
+            GuiVault::Card(c) => c.export_note_key(n, credential),
+        }
+    }
+}
+
+impl GuiVault {
+    /// Whether the keys are on a card, so that a spend needs it in the reader.
+    pub fn is_card(&self) -> bool {
+        matches!(self, GuiVault::Card(_))
+    }
+}

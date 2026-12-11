@@ -7,7 +7,10 @@
 //! `wallet` (default), `wallet-open`, `locked`, `setup`, `phrase`, `done`, `deposit`, `pay`,
 //! `receive`, `prompt`, `address`, `paid`, `failed`, `settings`. Only
 //! the first is reachable without a vault, a passphrase, a payer and a ledger,
-//! so the artist's loop needs a way to look at the rest. Second argument is a
+//! so the artist's loop needs a way to look at the rest. `wallet-private`
+//! is a private wallet's billfold; `deposit-private` and
+//! `deposit-private-working` its deposit; `receive-private` and
+//! `receive-private-ready` its Accept page. Second argument is a
 //! hi-DPI scale.
 
 use kenter_ui::{
@@ -117,6 +120,10 @@ fn screen(name: &str) -> Screen {
             },
         }),
         "setup" => Screen::Setup(SetupView { state: SetupState::Start }),
+        // Standard or private, when making a wallet and when restoring one:
+        // every line of the header differs between the two.
+        "setup-mode" => Screen::Setup(SetupView { state: SetupState::Mode { restoring: false } }),
+        "setup-mode-restoring" => Screen::Setup(SetupView { state: SetupState::Mode { restoring: true } }),
         // Rendered with a reader found and with none, because the two are
         // the screen's whole job: a holder must learn there is no card
         // before choosing the card, not after.
@@ -286,7 +293,7 @@ fn screen(name: &str) -> Screen {
         // Sample rows rather than `settings::local`, which reads the real
         // machine - the artist's loop should render the same picture on any.
         // The RPC server field, open, with a refusal showing.
-        "settings-rpc" => Screen::Settings(SettingsView {
+        "settings-rpc" => Screen::Settings(SettingsView { private: false,
             rpc_edit: Some(kenter_ui::RpcEdit {
                 typed: "https://soroban-testnet.stellar.org".into(),
                 error: Some(
@@ -297,7 +304,7 @@ fn screen(name: &str) -> Screen {
             }),
             ..Default::default()
         }),
-        "settings" => Screen::Settings(SettingsView {
+        "settings" => Screen::Settings(SettingsView { private: false,
             rows: vec![
                 ("wallet", r"C:\Users\someone\.kenter\wallet"),
                 ("inbox", r"C:\Users\someone\.kenter\wallet\inbox"),
@@ -328,6 +335,61 @@ fn screen(name: &str) -> Screen {
         // A note opened, so the verbs on the card are visible to the eye
         // that has to style them.
         "wallet-open" => Screen::Wallet(WalletView { expanded: Some(0), ..WalletView::sample() }),
+        // A private wallet's billfold, with a note open.
+        "wallet-private" => Screen::Wallet(kenter_ui::private_wallet::sample()),
+        // A private wallet's Accept page: the form, and a request part paid.
+        "receive-private" | "receive-private-ready" => {
+            let state = if name == "receive-private" {
+                kenter_ui::PrivateReceiveState::Form {
+                    typed: "12".into(),
+                    split: Some("$10 + $1 + $1".into()),
+                    error: None,
+                }
+            } else {
+                let c = "CCVARZR3INTYBVT6ODDK7M42GP4YWLNKJRT7TLECNVM2NR7B7OM6PBMC";
+                let o = "CDWPZVJIXMBIZNF53XUEOF37WNLBJZD7B2DU5UCYQ5EHMCUUT44ECEX7";
+                kenter_ui::PrivateReceiveState::Ready {
+                    request: format!(
+                        "kenter-private-request:2:{c}:{},{o}:{},{o}:{}",
+                        "3f".repeat(32),
+                        "a1".repeat(32),
+                        "c7".repeat(32)
+                    ),
+                    total: "$12".into(),
+                    split: "$10 + $1 + $1".into(),
+                    notes: 3,
+                    paid: 1,
+                    status: "1 of 3 notes paid; the rest may still be on their way".into(),
+                    copied: false,
+                }
+            };
+            Screen::PrivateReceive(kenter_ui::PrivateReceiveView {
+                notice: kenter_ui::private_wallet::NOTICE.into(),
+                state,
+            })
+        }
+        // A private wallet's deposit: the form, and partway through.
+        "deposit-private" | "deposit-private-working" => {
+            let state = if name == "deposit-private" {
+                kenter_ui::PrivateDepositState::Form { error: None }
+            } else {
+                kenter_ui::PrivateDepositState::Working {
+                    landed: 1,
+                    total: 3,
+                    what: "depositing note 2 of 3".into(),
+                }
+            };
+            Screen::PrivateDeposit(kenter_ui::PrivateDepositView {
+                values: vec!["$10.0000000".into(), "$1.0000000".into()],
+                selected: 0,
+                count: 3,
+                total: "$30.0000000".into(),
+                from: Some("GD7MDB7WXQ2ZVAPKBNJGZ4LKUQ2AT3CMVTX3HFOYZ5HXMMR6ZB2YCLHR".into()),
+                advice: None,
+                notice: kenter_ui::private_wallet::NOTICE.into(),
+                state,
+            })
+        }
         _ => Screen::Wallet(WalletView::sample()),
     }
 }

@@ -46,6 +46,18 @@ pub enum WalletError {
     #[error("chain error: {0}")]
     Chain(String),
 
+    /// A private-mode operation was refused: the note is in the wrong state,
+    /// a receipt matches nothing, the vault or the prover said no.
+    #[error("{0}")]
+    PrivateNote(String),
+
+    /// A private contract's tree could not be brought up to date and
+    /// checked (`private_tree::sync`). The wallet's copy of the leaves is as
+    /// it was and must not be proved against. Worth trying again: the usual
+    /// cause is the endpoint.
+    #[error("the private tree could not be synced: {0}")]
+    TreeSync(String),
+
     /// A token with this id already exists in the store.
     #[error("token already held: {0}")]
     Duplicate(String),

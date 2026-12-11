@@ -510,6 +510,15 @@ impl<T: CardTransport> StellarKeycard<T> {
     /// earlier moment.
     fn open_verified(&mut self, pin: &[u8]) -> VaultResult<SecureChannelV2<'_, T>> {
         let select = self.t.transmit(SELECT_AID).map_err(hw)?;
+        // A blank card answers every command but INIT with success and no
+        // data, VERIFY PIN included: a command that returns nothing (LOAD
+        // KEY) would seem to have worked. So no PIN goes to one.
+        let body = select.get(..select.len().saturating_sub(2)).unwrap_or(&[]);
+        if !crate::transport::parse_application_info(body).map_err(hw)?.initialized {
+            return Err(VaultError::Hardware(
+                "this card has not been set up (no PIN); refusing to send a PIN to it".into(),
+            ));
+        }
         if let Some(expected) = self.expected_id.clone() {
             let id = card_identity_pubkey(&select).map_err(hw)?;
             if id != expected {
@@ -1089,6 +1098,169 @@ impl<T: CardTransport> Bip85 for StellarKeycard<T> {
     }
 }
 
+/// SIGN's ECDSA algorithm and EXPORT KEY's public-only and extended-public
+/// forms (secp256k1).
+const SIGN_P2_ECDSA: u8 = 0x00;
+const EXPORT_P1_DERIVE: u8 = 0x01;
+const EXPORT_P2_PUBLIC: u8 = 0x01;
+const EXPORT_P2_EXTENDED_PUBLIC: u8 = 0x02;
+
+/// A path as the card takes it: 4 bytes a level, hardened ones with the top
+/// bit set.
+fn bip32_path_bytes(path: &[u32]) -> Vec<u8> {
+    path.iter().flat_map(|l| l.to_be_bytes()).collect()
+}
+
+fn bearer_refused() -> VaultError {
+    VaultError::Unsupported(
+        "a card makes no bearer notes yet: its bearer keys would cost a restore scan half a second each, \
+         and hand-off from a card is not built"
+            .into(),
+    )
+}
+
+/// r ‖ s from the content of a DER `SEQUENCE { INTEGER r, INTEGER s }`, as
+/// the card returns it under tag 0x30. Strict: every length exact and
+/// minimal, nothing after `s`, and r and s in [1, n). `s` is lowered to the
+/// form the circuit takes if the card did not lower it.
+pub(crate) fn ecdsa_from_der_content(content: &[u8]) -> VaultResult<[u8; 64]> {
+    fn integer(bytes: &[u8]) -> VaultResult<([u8; 32], &[u8])> {
+        let bad = |why: &str| VaultError::Hardware(format!("card signature: {why}"));
+        let (&tag, rest) = bytes.split_first().ok_or_else(|| bad("truncated"))?;
+        if tag != 0x02 {
+            return Err(bad("not an INTEGER"));
+        }
+        let (&len, rest) = rest.split_first().ok_or_else(|| bad("truncated"))?;
+        let len = len as usize;
+        if len == 0 || len > 33 || rest.len() < len {
+            return Err(bad("bad INTEGER length"));
+        }
+        let (value, rest) = rest.split_at(len);
+        // Minimal: no leading zero unless the next byte has its top bit set,
+        // and a positive number.
+        if value[0] & 0x80 != 0 || (len > 1 && value[0] == 0 && value[1] & 0x80 == 0) {
+            return Err(bad("not a minimal positive INTEGER"));
+        }
+        // 33 bytes only for the zero byte in front of a top bit.
+        if len == 33 && value[0] != 0 {
+            return Err(bad("an INTEGER longer than 32 bytes"));
+        }
+        let value = if len == 33 { &value[1..] } else { value };
+        let mut out = [0u8; 32];
+        out[32 - value.len()..].copy_from_slice(value);
+        Ok((out, rest))
+    }
+    let (r, rest) = integer(content)?;
+    let (s, rest) = integer(rest)?;
+    if !rest.is_empty() {
+        return Err(VaultError::Hardware("card signature: bytes after s".into()));
+    }
+    // Rejects r or s of zero or at least the group order.
+    let sig = k256::ecdsa::Signature::from_scalars(r, s)
+        .map_err(|_| VaultError::Hardware("card signature: r or s out of range".into()))?;
+    let sig = sig.normalize_s();
+    let mut out = [0u8; 64];
+    out.copy_from_slice(&sig.to_bytes());
+    Ok(out)
+}
+
+/// The template's whole DER sequence under tag 0x30, as the card sends it.
+fn der_content(resp: &[u8]) -> VaultResult<Vec<u8>> {
+    tlv_value(resp, 0x30).ok_or_else(|| hw("sign: no ECDSA signature in the reply"))
+}
+
+/// Private-mode note keys. Spend keys only: the card signs with
+/// them and never lets one out. The wallet takes every spend public key
+/// from [`NoteKeys::spend_account`], so the card is asked for that once per
+/// note or scan, and otherwise only to sign.
+///
+/// Each call opens its own channel and verifies the PIN for that call
+/// alone, as every other call here does.
+impl<T: CardTransport> kenter_vault::notekey::NoteKeys for StellarKeycard<T> {
+    fn note_public(
+        &mut self,
+        scheme: kenter_vault::notekey::NoteScheme,
+        n: u32,
+        credential: &[u8],
+    ) -> VaultResult<kenter_vault::notekey::NotePublic> {
+        use kenter_vault::notekey::{note_key_path, NotePublic, NoteScheme};
+        if scheme == NoteScheme::Bearer {
+            return Err(bearer_refused());
+        }
+        let path = bip32_path_bytes(&note_key_path(scheme, n));
+        let mut sc = self.open_verified(credential)?;
+        let resp = sc.send(0x80, INS_EXPORT_KEY, EXPORT_P1_DERIVE, EXPORT_P2_PUBLIC, &path).map_err(hw)?;
+        let public = tlv_value(&resp, 0x80).ok_or_else(|| hw("export: no public key"))?;
+        let vk = k256::ecdsa::VerifyingKey::from_sec1_bytes(&public).map_err(|_| hw("export: not a point"))?;
+        let point = vk.to_sec1_point(false);
+        let (Some(x), Some(y)) = (point.x(), point.y()) else {
+            return Err(hw("export: not a point"));
+        };
+        let mut out = NotePublic { x: [0; 32], y: [0; 32] };
+        out.x.copy_from_slice(x);
+        out.y.copy_from_slice(y);
+        Ok(out)
+    }
+
+    fn spend_account(&mut self, credential: &[u8]) -> VaultResult<kenter_vault::notekey::SpendAccount> {
+        use kenter_vault::notekey::{SpendAccount, SPEND_ACCOUNT_PATH};
+        let path = bip32_path_bytes(&SPEND_ACCOUNT_PATH);
+        let mut sc = self.open_verified(credential)?;
+        let resp = sc
+            .send(0x80, INS_EXPORT_KEY, EXPORT_P1_DERIVE, EXPORT_P2_EXTENDED_PUBLIC, &path)
+            .map_err(hw)?;
+        let public = tlv_value(&resp, 0x80).ok_or_else(|| hw("export: no public key"))?;
+        let chain = tlv_value(&resp, 0x82).ok_or_else(|| hw("export: no chain code"))?;
+        SpendAccount::from_parts(&public, &chain)
+    }
+
+    fn makes_bearer_notes(&self) -> bool {
+        false
+    }
+
+    fn sign_note(
+        &mut self,
+        scheme: kenter_vault::notekey::NoteScheme,
+        n: u32,
+        message: &[u8; 32],
+        credential: &[u8],
+    ) -> VaultResult<[u8; 64]> {
+        use kenter_vault::notekey::{note_key_path, verifies, NotePublic, NoteScheme};
+        if scheme == NoteScheme::Bearer {
+            return Err(bearer_refused());
+        }
+        let mut data = message.to_vec();
+        data.extend_from_slice(&bip32_path_bytes(&note_key_path(scheme, n)));
+        let resp = {
+            let mut sc = self.open_verified(credential)?;
+            sc.send(0x80, INS_SIGN, SIGN_P1_DERIVE, SIGN_P2_ECDSA, &data).map_err(hw)?
+        };
+        let sig = ecdsa_from_der_content(&der_content(&resp)?)?;
+        // The card's own key first, for a plain error; the wallet then checks
+        // it against the note's key, the one in its commitment, before
+        // proving.
+        let public = tlv_value(&resp, 0x80).ok_or_else(|| hw("sign: no public key"))?;
+        let vk = k256::ecdsa::VerifyingKey::from_sec1_bytes(&public).map_err(|_| hw("sign: not a point"))?;
+        let point = vk.to_sec1_point(false);
+        let (Some(x), Some(y)) = (point.x(), point.y()) else {
+            return Err(hw("sign: not a point"));
+        };
+        let mut card_key = NotePublic { x: [0; 32], y: [0; 32] };
+        card_key.x.copy_from_slice(x);
+        card_key.y.copy_from_slice(y);
+        if !verifies(&card_key, message, &sig) {
+            return Err(VaultError::Hardware(format!(
+                "the card's signature for note {n} does not verify under the key it returned"
+            )));
+        }
+        Ok(sig)
+    }
+
+    fn export_note_key(&mut self, _n: u32, _credential: &[u8]) -> VaultResult<kenter_vault::notekey::NoteSecret> {
+        Err(bearer_refused())
+    }
+}
+
 /// Verify an Ed25519 signature over a 32-byte hash (helper for callers/tests).
 pub fn verify_ed25519(pubkey: &[u8; 32], hash: &[u8; 32], sig: &[u8; 64]) -> bool {
     match (VerifyingKey::from_bytes(pubkey), Signature::from_slice(sig)) {
@@ -1100,6 +1272,48 @@ pub fn verify_ed25519(pubkey: &[u8; 32], hash: &[u8; 32], sig: &[u8; 64]) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The card's DER signature is parsed strictly and lowered.
+    #[test]
+    fn a_card_signature_is_read_strictly() {
+        use k256::ecdsa::signature::hazmat::PrehashSigner;
+        let sk = k256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let sig: k256::ecdsa::Signature = sk.sign_prehash(&[9u8; 32]).unwrap();
+        let low = sig.normalize_s();
+        let der = low.to_der();
+        let content = &der.as_bytes()[2..];
+        assert_eq!(ecdsa_from_der_content(content).unwrap()[..], low.to_bytes()[..]);
+        // A high s comes back lowered.
+        let (r, s) = (low.r(), low.s());
+        let high = k256::ecdsa::Signature::from_scalars(r.to_bytes(), (-*s.as_ref()).to_bytes()).unwrap();
+        let high_der = high.to_der();
+        assert_eq!(ecdsa_from_der_content(&high_der.as_bytes()[2..]).unwrap()[..], low.to_bytes()[..]);
+        // Refused: trailing bytes, truncation, a wrong tag, a non-minimal or
+        // negative integer, zero.
+        let mut trailing = content.to_vec();
+        trailing.push(0);
+        assert!(ecdsa_from_der_content(&trailing).is_err());
+        assert!(ecdsa_from_der_content(&content[..content.len() - 1]).is_err());
+        let mut tag = content.to_vec();
+        tag[0] = 0x03;
+        assert!(ecdsa_from_der_content(&tag).is_err());
+        assert!(ecdsa_from_der_content(&[0x02, 0x02, 0x00, 0x01, 0x02, 0x01, 0x01]).is_err(), "padded r");
+        assert!(ecdsa_from_der_content(&[0x02, 0x01, 0x81, 0x02, 0x01, 0x01]).is_err(), "negative r");
+        assert!(ecdsa_from_der_content(&[0x02, 0x01, 0x00, 0x02, 0x01, 0x01]).is_err(), "r = 0");
+        // 33 bytes that do not start with the zero byte: too long.
+        let mut long = vec![0x02, 0x21, 0x01];
+        long.extend_from_slice(&[0x11; 32]);
+        long.extend_from_slice(&[0x02, 0x01, 0x01]);
+        assert!(ecdsa_from_der_content(&long).is_err(), "33-byte r without the zero byte");
+        // r = the group order: out of range.
+        let mut order = vec![0x02, 0x21, 0x00];
+        order.extend_from_slice(&[
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xba, 0xae,
+            0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
+        ]);
+        order.extend_from_slice(&[0x02, 0x01, 0x01]);
+        assert!(ecdsa_from_der_content(&order).is_err());
+    }
 
     #[test]
     fn testnet_network_id() {

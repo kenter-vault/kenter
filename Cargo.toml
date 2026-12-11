@@ -14,7 +14,12 @@ members = [
     "crates/kenter-node",
     "crates/kenter-print",
     "crates/kenter-systest",
+    "crates/kenter-note",
+    "crates/kenter-relayer",
 ]
+# kenter-prover is its own workspace: it is built from files its fetch.sh
+# brings in, and everything above must build without them.
+exclude = ["crates/kenter-prover"]
 
 [workspace.package]
 edition = "2024"

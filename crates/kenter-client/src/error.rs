@@ -38,6 +38,10 @@ pub enum ClientError {
     #[error("missing return value")]
     MissingReturnValue,
 
+    /// A relayer could not be reached, or answered nothing readable.
+    #[error("relayer: {0}")]
+    Relayer(String),
+
     /// The RPC answered with a ledger entry that is not the one we asked
     /// for.
     ///

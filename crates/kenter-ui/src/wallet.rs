@@ -650,6 +650,10 @@ fn reconciled_view(
         }),
         backup: backup_line(last_backup, held),
         disputed: disputed_line(&reconciled),
+        private: false,
+        notice: None,
+        said: None,
+        scan_due: false,
     }
 }
 
@@ -739,6 +743,10 @@ pub fn local_view(
         backup: backup_line(last_backup, all),
         disputed: None,
         token: net.token_line(),
+        private: false,
+        notice: None,
+        said: None,
+        scan_due: false,
     }
 }
 
@@ -750,6 +758,9 @@ pub fn load_local(dir: &std::path::Path, creds: StoreCredentials) -> Option<Wall
         .build()
         .ok()?;
     rt.block_on(async {
+        if crate::private_wallet::is_private(&store).await {
+            return crate::private_wallet::local(&store).await;
+        }
         let held = store.all().await.ok()?;
         let last_backup = store.last_backup().await.ok().flatten();
         Some(local_view(Network::current(), &held, last_backup.as_ref(), "", false))

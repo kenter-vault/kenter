@@ -3,7 +3,8 @@
 #   powershell -File packaging\windows\build-msi.ps1            # testnet build
 #   powershell -File packaging\windows\build-msi.ps1 -Mainnet   # needs KENTER_MAINNET_MINT/_ROSTER set
 #
-# Needs: the Rust toolchain (rust-toolchain.toml), and WiX 5 as a .NET tool:
+# Needs: the Rust toolchain (rust-toolchain.toml), Git Bash (for the prover's
+# fetch script), and WiX 5 as a .NET tool:
 #   dotnet tool install --global wix --version 5.0.2
 #
 # Output: dist\kenter-<version>-<network>-x64.msi, and its line in
@@ -34,6 +35,10 @@ if ($Mainnet) {
 Write-Host "Building Kenter $version ($network)"
 cargo build --release --locked -p kenter-node --features tray --bins @netFeature
 if ($LASTEXITCODE) { throw 'cargo build kenter-node failed' }
+# The prover for private-mode spends, beside the wallet (kenter-prover/README.md).
+# Fetched again and built locked, so a release never builds from old sources.
+& bash crates/kenter-prover/build-release.sh
+if ($LASTEXITCODE) { throw 'building kenter-prover failed' }
 # packaged: skins only from beside the executable, no source-tree fallback.
 cargo build --release --locked -p kenter-ui --bin kenter-ui --features packaged @netFeature
 if ($LASTEXITCODE) { throw 'cargo build kenter-ui failed' }
@@ -57,6 +62,7 @@ $msi = "dist\kenter-$version-$network-x64.msi"
 & $wix build packaging\windows\kenter.wxs -arch x64 `
     -d "Version=$version" `
     -d "BinDir=$repo\target\release" `
+    -d "ProverDir=$repo\crates\kenter-prover\target\release" `
     -d "AssetsDir=$repo\packaging\assets" `
     -d "SkinsSrc=$repo\crates\kenter-ui\skins\kenter" `
     -o $msi

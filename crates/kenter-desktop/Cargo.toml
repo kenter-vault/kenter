@@ -28,7 +28,12 @@ sha2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 hex = { workspace = true }
+# Private mode: addresses and contexts for the spend commands.
+kenter-note = { path = "../kenter-note" }
+stellar-strkey = { workspace = true }
 rand = { workspace = true }
+# The inputs to a spend proof are wiped after they are sent to the prover.
+zeroize = { workspace = true }
 
 [dev-dependencies]
 # Store keys in tests are held in Zeroizing buffers like the real ones.

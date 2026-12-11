@@ -145,15 +145,36 @@ fn derive_hardened(parent: &Node, index: u32) -> Result<Node> {
     // `Scalar: Reduce<FieldBytes>`; the published BIP85 and BIP39 vectors
     // below pin the arithmetic. k256 0.14 is required rather than 0.13:
     // 0.13 pulls in `crypto-bigint 0.5.5`, whose constant-time operations
-    // are not, and this function reduces secret material on both lines.
-    use k256::elliptic_curve::ops::Reduce;
-    use k256::{FieldBytes, Scalar};
-
+    // are not, and `tweak` reduces secret material on both lines.
     let mut mac = HmacSha512::new_from_slice(&parent.chain_code).map_err(|_| VaultError::Crypto)?;
     mac.update(&[0x00]);
     mac.update(parent.key.as_slice());
     mac.update(&(0x8000_0000u32 | index).to_be_bytes());
     let i = mac.finalize().into_bytes();
+    tweak(parent, &i)
+}
+
+/// One unhardened BIP32 step. The parent's public key goes into the HMAC
+/// instead of its private key, so the child's public key can be had from
+/// the parent's public key and chain code alone
+/// ([`crate::notekey::SpendAccount`]).
+fn derive_normal(parent: &Node, index: u32) -> Result<Node> {
+    if index & 0x8000_0000 != 0 {
+        return Err(VaultError::Crypto2("an unhardened BIP32 index must be below 2^31".into()));
+    }
+    let sk = k256::ecdsa::SigningKey::from_slice(parent.key.as_slice()).map_err(|_| VaultError::Crypto)?;
+    let public = sk.verifying_key().to_sec1_point(true);
+    let mut mac = HmacSha512::new_from_slice(&parent.chain_code).map_err(|_| VaultError::Crypto)?;
+    mac.update(public.as_bytes());
+    mac.update(&index.to_be_bytes());
+    let i = mac.finalize().into_bytes();
+    tweak(parent, &i)
+}
+
+/// The child from a step's HMAC output: key `IL + k_par`, chain code `IR`.
+fn tweak(parent: &Node, i: &[u8]) -> Result<Node> {
+    use k256::elliptic_curve::ops::Reduce;
+    use k256::{FieldBytes, Scalar};
 
     // k_i = (IL + k_par) mod n. BIP32 says to skip the index if IL >= n or the
     // result is zero; both are ~2^-127 events, and silently skipping would
@@ -178,6 +199,35 @@ fn derive_hardened(parent: &Node, index: u32) -> Result<Node> {
     let mut chain_code = [0u8; 32];
     chain_code.copy_from_slice(&i[32..]);
     Ok(Node { key, chain_code })
+}
+
+/// The BIP32 private key at an all-hardened path from a BIP-39 seed.
+///
+/// For keys that are used as secp256k1 keys in their own right
+/// ([`crate::notekey`]). BIP85 children go through [`entropy`] instead.
+pub(crate) fn bip32_private_key(seed: &[u8], path: &[u32]) -> Result<Zeroizing<[u8; 32]>> {
+    Ok(bip32_node(seed, path)?.key)
+}
+
+/// The BIP32 node at an all-hardened path: private key and chain code.
+fn bip32_node(seed: &[u8], path: &[u32]) -> Result<Node> {
+    let mut node = bip32_master(seed)?;
+    for &element in path {
+        node = derive_hardened(&node, element)?;
+    }
+    Ok(node)
+}
+
+/// The private key at an all-hardened path, then one unhardened step `last`.
+pub(crate) fn bip32_private_key_then_normal(seed: &[u8], hardened: &[u32], last: u32) -> Result<Zeroizing<[u8; 32]>> {
+    Ok(derive_normal(&bip32_node(seed, hardened)?, last)?.key)
+}
+
+/// The private key and chain code at an all-hardened path: what an
+/// extended public key is made from.
+pub(crate) fn bip32_key_and_chain(seed: &[u8], path: &[u32]) -> Result<(Zeroizing<[u8; 32]>, [u8; 32])> {
+    let node = bip32_node(seed, path)?;
+    Ok((node.key, node.chain_code))
 }
 
 /// Raw BIP85 entropy at a path, truncated to `len` bytes (1–64).

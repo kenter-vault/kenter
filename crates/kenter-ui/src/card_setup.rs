@@ -146,6 +146,13 @@ impl std::fmt::Debug for CardWallet {
 /// `docs/architecture/custody.md`). Its
 /// credential is BIP85 child 2, so the card is still the single unlock.
 pub fn provision(pin: &[u8]) -> Result<CardWallet, String> {
+    provision_as(pin, None, false)
+}
+
+/// [`provision`], recording the kind of wallet chosen at setup in the store,
+/// sealed under the card's store key. `restoring` with private mode leaves
+/// a seed scan due, as a software restore does.
+pub fn provision_as(pin: &[u8], mode: Option<kenter_wallet::WalletMode>, restoring: bool) -> Result<CardWallet, String> {
     use kenter_vault::{account_vault_credential, vault_bound_credentials, KeyVault, SoftVault};
 
     // The account vault. Seedless on purpose: the seed is the card's.
@@ -186,7 +193,7 @@ pub fn provision(pin: &[u8]) -> Result<CardWallet, String> {
     }
 
     let mut card = connect()?;
-    let (_store, backup) =
+    let (store_creds, backup) =
         vault_bound_credentials(&mut card, pin).map_err(|e| format!("deriving keys: {e}"))?;
     let account_cred =
         account_vault_credential(&mut card, pin).map_err(|e| format!("deriving keys: {e}"))?;
@@ -221,6 +228,21 @@ pub fn provision(pin: &[u8]) -> Result<CardWallet, String> {
             &account_cred[..],
         )
         .map_err(|e| format!("recording custody: {e}"))?;
+
+    if let Some(mode) = mode {
+        use kenter_wallet::private_notes::PrivateStore;
+        let dir = crate::wallet::default_wallet_dir().ok_or("set KENTER_WALLET_DIR to choose where the wallet lives")?;
+        let mut store = kenter_wallet::FileStore::open(&dir, store_creds).map_err(|e| e.to_string())?;
+        let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+        rt.block_on(async {
+            store.set_wallet_mode(mode).await?;
+            if restoring && mode == kenter_wallet::WalletMode::Private {
+                store.set_seed_scan_due(true).await?;
+            }
+            Ok::<(), kenter_wallet::WalletError>(())
+        })
+        .map_err(|e| format!("recording the kind of wallet: {e}"))?;
+    }
 
     let backup_path = write_working_copy(&backup)?;
     Ok(CardWallet {

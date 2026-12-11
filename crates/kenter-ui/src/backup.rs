@@ -88,13 +88,16 @@ pub async fn save(
     let tokens = store.all().await.map_err(|e| e.to_string())?;
     let pending = store.pending().await.map_err(|e| e.to_string())?;
     let next = store.advance_owner_index(0).await.map_err(|e| e.to_string())?;
-    let bytes = backup::encode(key, seed, &tokens, &pending, Some(next), now)
+    // Private-mode notes go in the same file, and count toward coverage.
+    let private = backup::PrivateBackup::of(store).await.map_err(|e| e.to_string())?;
+    let bytes = backup::encode_with_private(key, seed, &tokens, &pending, Some(next), &private, now)
         .map_err(|e| e.to_string())?;
 
     write_atomic(dest, &bytes)?;
     store
-        .record_backup(backup::record_for(
+        .record_backup(backup::record_for_all(
             &tokens,
+            &private,
             now,
             Some(dest.display().to_string()),
         ))
@@ -123,13 +126,16 @@ pub async fn refresh_working_copy(
     // Read the file rather than the record: this copy's freshness is its own
     // question, and the record is about the holder's real backup.
     let on_disk = std::fs::read(&path).ok();
-    if backup::coverage(on_disk.as_deref(), &seed.fingerprint, &tokens).is_covered() {
+    let current = backup::PrivateBackup::of(store).await.map_err(|e| e.to_string())?;
+    if backup::coverage_all(on_disk.as_deref(), &seed.fingerprint, &tokens, &current).is_covered() {
         return Ok(None);
     }
 
     let pending = store.pending().await.map_err(|e| e.to_string())?;
     let next = store.advance_owner_index(0).await.map_err(|e| e.to_string())?;
-    let bytes = backup::encode(key, seed, &tokens, &pending, Some(next), now)
+    // Private-mode notes go in the same file, and count toward coverage.
+    let private = backup::PrivateBackup::of(store).await.map_err(|e| e.to_string())?;
+    let bytes = backup::encode_with_private(key, seed, &tokens, &pending, Some(next), &private, now)
         .map_err(|e| e.to_string())?;
     write_atomic(&path, &bytes)?;
     Ok(Some(path))
@@ -137,9 +143,16 @@ pub async fn refresh_working_copy(
 
 /// What the billfold shows: coverage against the holder's real backup.
 pub async fn coverage(store: &FileStore) -> Result<Coverage, String> {
+    use kenter_wallet::private_notes::PrivateStore;
     let record = store.last_backup().await.map_err(|e| e.to_string())?;
     let tokens = store.all().await.map_err(|e| e.to_string())?;
-    Ok(backup::coverage_of_record(record.as_ref(), &tokens))
+    // Read without the counter: this runs on every paint and holds `&store`.
+    let private = backup::PrivateBackup {
+        notes: store.notes().await.map_err(|e| e.to_string())?,
+        next_note_index: None,
+        wallet_mode: None,
+    };
+    Ok(backup::coverage_of_record_all(record.as_ref(), &tokens, &private))
 }
 
 /// Read a file's header, without any key: the first step of a restore.
@@ -162,9 +175,13 @@ pub async fn restore_file(
     let bytes =
         std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let contents = open(key, fingerprint, &bytes)?;
+    // The kind first, so nothing is written to a wallet the file does not
+    // fit.
+    backup::settle_mode(store, &contents).await.map_err(|e| e.to_string())?;
     let report = backup::restore(store, &contents)
         .await
         .map_err(|e| e.to_string())?;
+    backup::restore_private(store, &contents.private).await.map_err(|e| e.to_string())?;
     adopt(store, &contents, Some(path.display().to_string())).await?;
     Ok(report)
 }
@@ -198,8 +215,9 @@ pub async fn adopt(
         return Ok(());
     }
     store
-        .record_backup(backup::record_for(
+        .record_backup(backup::record_for_all(
             &contents.tokens,
+            &contents.private,
             contents.created_at,
             whence,
         ))

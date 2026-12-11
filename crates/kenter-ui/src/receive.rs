@@ -85,6 +85,32 @@ pub enum UiEvent {
     Restored(Result<String, String>),
     /// First run put the notes back, or could not. `Ok` carries how many.
     RestoredAtSetup(Result<usize, String>),
+    /// A private deposit moved on: another note landed, or it ended.
+    PrivateDeposit(crate::PrivateDepositState),
+    /// A private request was made and kept: what to show, and the notes
+    /// the watch follows.
+    PrivateRequestMade {
+        state: crate::PrivateReceiveState,
+        asked: Vec<(kenter_client::network::PrivateEntry, [u8; 32])>,
+    },
+    /// A private request could not be made.
+    PrivateReceive(crate::PrivateReceiveState),
+    /// A private request was checked: what paying it would do, and which
+    /// notes pay which entries. `Err` says why it cannot be paid.
+    PrivateChecked(Result<(kenter_wallet::private_notes::PaymentRequest, crate::PrivatePayState, Vec<(usize, String)>), String>),
+    /// A private payment moved on, or ended.
+    PrivatePay(crate::PrivatePayState),
+    /// Notes were picked for a private redemption: their ids, how they
+    /// read, and the amount. `Err` says why the amount cannot be made.
+    PrivatePicked(Result<(Vec<String>, String, String, Option<String>), String>),
+    /// A private redemption moved on, or ended.
+    PrivateRedeem(crate::PrivateRedeemState),
+    /// Looking for a private wallet's notes from its seed finished: what
+    /// was found, or why it could not look.
+    PrivateRecovered(Result<String, String>),
+    /// The watch on a private request: how many of its notes are paid
+    /// (`None` when the last look failed), and a line on it.
+    PrivateReceivePaid { paid: Option<u32>, status: String },
     /// A restore's spend notes were checked against the vault.
     OwnershipChecked(Result<kenter_wallet::OwnershipReport, String>),
     /// The holder unlocked. Carries what the session needs to act without

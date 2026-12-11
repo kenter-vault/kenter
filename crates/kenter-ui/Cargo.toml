@@ -48,6 +48,7 @@ softbuffer = "0.4"
 kenter-wallet = { path = "../kenter-wallet", features = ["fs"] }
 kenter-client = { path = "../kenter-client", features = ["wallet"] }
 kenter-crypto = { path = "../kenter-crypto" }
+kenter-note = { path = "../kenter-note" }
 # Software custody, for deriving owner keys behind the authorization prompt.
 kenter-vault = { path = "../kenter-vault" }
 # Card custody. Desktop-only, like this crate: it brings in PC/SC.

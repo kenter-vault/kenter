@@ -22,7 +22,8 @@ hmac = { workspace = true }
 sha2 = { workspace = true }
 # BIP85 derives over BIP32/secp256k1, which needs one mod-n addition per
 # hardened step. Pure Rust and wasm-safe, like everything else in this crate.
-k256 = { version = "0.14", features = ["arithmetic"], default-features = false }
+# "ecdsa" is for private-mode note keys (src/notekey.rs), which sign.
+k256 = { version = "0.14", features = ["arithmetic", "ecdsa"], default-features = false }
 
 # Constant-time comparison for the header MAC, which is checked against
 # bytes an attacker may have written.
@@ -38,5 +39,8 @@ thiserror = { workspace = true }
 bip39 = { version = "3.0.0", features = ["rand", "zeroize"] }
 
 [dev-dependencies]
+# The spend message a note key signs is a Poseidon2 hash; the tests pin a
+# signature the circuit's own tests accept.
+kenter-note = { path = "../kenter-note" }
 # Verify vault signatures directly in tests.
 ed25519-dalek = { workspace = true }

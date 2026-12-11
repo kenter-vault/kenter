@@ -2,3 +2,10 @@ Kenter
 Copyright 2026 The Kenter Project
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes third-party software:
+
+  circuits/vendor/poseidon
+    The Noir Poseidon hashing library (https://github.com/noir-lang/poseidon),
+    tag v0.2.0, commit 4bc50d88dd8d94a00a95730fd76501e676417abf. Apache
+    License 2.0. Unmodified. See circuits/vendor/poseidon/NOTICE.

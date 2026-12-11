@@ -924,3 +924,17 @@ mod fmt_tests {
         assert_eq!(super::fmt_amount(25_000_000, "\u{a4}"), "\u{a4}2.5000000");
     }
 }
+
+/// What kind of notes a wallet holds, chosen once when it is made.
+///
+/// A standard wallet holds printed notes (the mint); a private wallet holds
+/// private-mode notes and nothing else. A wallet with no mode recorded was
+/// made before the choice existed, or by the command line, and may hold
+/// either. Once recorded the mode never changes: switching means a new
+/// wallet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WalletMode {
+    Standard,
+    Private,
+}

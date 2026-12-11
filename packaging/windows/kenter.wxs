@@ -41,6 +41,10 @@
         <File Id="WalletExe" Source="$(BinDir)\kenter-ui.exe" KeyPath="yes" />
       </Component>
       <Component>
+        <!-- Proves private-mode spends; the wallet runs it from beside itself. -->
+        <File Id="ProverExe" Source="$(ProverDir)\kenter-prover.exe" KeyPath="yes" />
+      </Component>
+      <Component>
         <File Id="TrayExe" Source="$(BinDir)\kenter-node-tray.exe" KeyPath="yes" />
       </Component>
       <Component>

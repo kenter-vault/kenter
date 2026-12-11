@@ -4,3 +4,10 @@ packaging/linux/** text eol=lf
 *.sh text eol=lf
 # ssh-keygen reads this; CRLF would end up inside the key comment.
 allowed_signers text eol=lf
+# The circuit is built on Linux, and bash sources the toolchain pin.
+circuits/** text eol=lf
+# Proofs and verification keys are bytes.
+*.proof binary
+contracts/kenter-private/contract/tests/fixtures/vk binary
+# bash reads the pins.
+crates/kenter-prover/pins.txt text eol=lf

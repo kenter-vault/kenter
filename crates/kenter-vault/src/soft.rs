@@ -780,6 +780,55 @@ impl crate::bip85::Bip85 for SoftVault {
     }
 }
 
+impl crate::notekey::NoteKeys for SoftVault {
+    fn note_public(
+        &mut self,
+        scheme: crate::notekey::NoteScheme,
+        n: u32,
+        credential: &[u8],
+    ) -> Result<crate::notekey::NotePublic> {
+        let seed = self.unwrap_seed(credential)?;
+        let key = crate::notekey::key_from_seed(&seed, scheme, n)?;
+        crate::notekey::public_of(&key)
+    }
+
+    fn spend_account(&mut self, credential: &[u8]) -> Result<crate::notekey::SpendAccount> {
+        let seed = self.unwrap_seed(credential)?;
+        crate::notekey::spend_account_from_seed(&seed)
+    }
+
+    fn note_publics(
+        &mut self,
+        keys: &[(crate::notekey::NoteScheme, u32)],
+        credential: &[u8],
+    ) -> Result<Vec<crate::notekey::NotePublic>> {
+        let seed = self.unwrap_seed(credential)?;
+        keys.iter()
+            .map(|(scheme, n)| crate::notekey::public_of(&*crate::notekey::key_from_seed(&seed, *scheme, *n)?))
+            .collect()
+    }
+
+    fn sign_note(
+        &mut self,
+        scheme: crate::notekey::NoteScheme,
+        n: u32,
+        message: &[u8; 32],
+        credential: &[u8],
+    ) -> Result<[u8; 64]> {
+        let seed = self.unwrap_seed(credential)?;
+        let key = crate::notekey::key_from_seed(&seed, scheme, n)?;
+        crate::notekey::sign_with(&key, message)
+    }
+
+    /// Bearer keys only. A software vault could export any key; it keeps
+    /// the card's rule so that "spend" means the same in either custody.
+    fn export_note_key(&mut self, n: u32, credential: &[u8]) -> Result<crate::notekey::NoteSecret> {
+        let seed = self.unwrap_seed(credential)?;
+        let key = crate::notekey::key_from_seed(&seed, crate::notekey::NoteScheme::Bearer, n)?;
+        Ok(crate::notekey::NoteSecret::from_bytes(*key))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

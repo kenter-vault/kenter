@@ -9,7 +9,7 @@ description = "Soroban RPC client for kenter-mint and kenter-roster contracts"
 [features]
 # Adapter that makes MintClient satisfy kenter_wallet::ChainRead. Off by default
 # (native-only; pulls the wallet core). Shells that drive the wallet enable it.
-wallet = ["dep:kenter-wallet"]
+wallet = ["dep:kenter-wallet", "dep:kenter-note"]
 # Build for mainnet instead of testnet (`network.rs`). The network is fixed
 # per build; a release is built with this on, and with KENTER_MAINNET_MINT
 # and KENTER_MAINNET_ROSTER set in the build environment.
@@ -19,6 +19,7 @@ mainnet = []
 kenter-crypto = { path = "../kenter-crypto" }
 # Optional: only for the `wallet` feature's ChainRead adapter (see src/wallet.rs).
 kenter-wallet = { path = "../kenter-wallet", optional = true }
+kenter-note = { path = "../kenter-note", optional = true }
 
 # Soroban transaction building + XDR
 stellar-xdr = { version = "23", features = ["std", "curr"] }
@@ -26,6 +27,7 @@ stellar-strkey = { workspace = true }
 
 # HTTP client for Soroban RPC
 reqwest = { version = "0.12", features = ["json"] }
+url = "2.5"
 
 # Serialization
 serde = { workspace = true }

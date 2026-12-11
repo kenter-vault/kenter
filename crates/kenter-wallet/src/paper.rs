@@ -844,6 +844,8 @@ impl Recovered {
     /// through exactly the same code.
     pub fn into_contents(self, created_at: i64) -> crate::backup::BackupContents {
         crate::backup::BackupContents {
+            // Paper does not carry private-mode notes.
+            private: Default::default(),
             tokens: self.tokens,
             pending: self.pending,
             next_owner_index: self.next_owner_index,

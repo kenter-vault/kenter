@@ -34,12 +34,14 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod private_jobs;
+
 use kenter_ui::receive::{self, UiEvent};
 use kenter_ui::wallet::{default_wallet_dir, load, Network};
 use kenter_ui::{
     account, canvas_to_argb, deposit, pay, redemption, settings, setup, AccountView, Action,
     DepositPreview, DepositState, DepositView, Interaction, LockedView, NoteCard, PayState,
-    PayView, PayableRow, ReceiveState, ReceiveView, RedeemQuote, RedeemState, RedeemView, Screen,
+    PayView, PayableRow, PrivateDepositState, PrivateReceiveState, ReceiveState, ReceiveView, RedeemQuote, RedeemState, RedeemView, Screen,
     SetupState, SetupView, Ui, WalletView, H, W,
 };
 use kenter_wallet::StoreCredentials;
@@ -70,7 +72,28 @@ fn load_view(creds: Option<StoreCredentials>) -> WalletView {
         Ok(rt) => rt,
         Err(e) => return WalletView::empty(&format!("runtime: {e}")),
     };
-    rt.block_on(load(&dir, Network::current(), creds))
+    rt.block_on(async {
+        // The kind of wallet decides the billfold. Read under the same
+        // credentials; a store that will not open is the standard path's
+        // to report.
+        let private = match &creds {
+            Some(c) => match kenter_wallet::FileStore::open(&dir, c.clone()) {
+                Ok(store) => kenter_ui::private_wallet::is_private(&store).await,
+                Err(_) => false,
+            },
+            None => false,
+        };
+        match creds {
+            Some(c) if private => kenter_ui::private_wallet::load(&dir, Network::current(), c).await,
+            creds => load(&dir, Network::current(), creds).await,
+        }
+    })
+}
+
+/// Whether this build offers private wallets: it lists private contracts.
+/// A build that lists none asks no question at first run.
+fn private_offered() -> bool {
+    !kenter_client::network::built().private.is_empty()
 }
 
 /// Keep the copy beside the vault current.
@@ -831,6 +854,9 @@ struct App {
     /// The generated phrase, in memory only, from the moment it is shown to
     /// the moment the vault accepts it.
     setup_phrase: Option<Zeroizing<String>>,
+    /// The kind of wallet first run is making, once chosen. Written into
+    /// the store with the vault; `None` when the build offers no choice.
+    setup_mode: Option<kenter_wallet::WalletMode>,
     /// The backup file first run is restoring from, and what its header
     /// says. Drives the custody the vault is written with, and the notes
     /// that are put back once it is unlocked.
@@ -879,6 +905,31 @@ struct App {
     /// an address exists, so leaving the page has to tell it to stop — nothing
     /// else will, and a window can be closed with a thread still polling.
     cancel: Arc<AtomicBool>,
+    /// Stops the watch on a private request. Its own flag, replaced for
+    /// each watch, so a standard receive never stops it or the reverse.
+    private_cancel: Arc<AtomicBool>,
+    /// The private request last made, kept so the Accept page shows it
+    /// again until it is paid rather than making another.
+    private_request: Option<(PrivateReceiveState, Vec<(kenter_client::network::PrivateEntry, [u8; 32])>)>,
+    /// A checked private request and the notes planned to pay it, between
+    /// the check and the payment.
+    private_pay: Option<(kenter_wallet::private_notes::PaymentRequest, Vec<(usize, String)>)>,
+    /// The notes picked for a private redemption, between choosing the
+    /// amount and naming where it goes.
+    private_redeem: Option<Vec<String>>,
+    /// Through a relayer: what it takes from the picked notes, and what
+    /// arrives, for the review.
+    private_redeem_fee: Option<String>,
+    /// First run is restoring a private wallet from its recovery phrase
+    /// alone: the store is told a seed scan is due.
+    private_recover_pending: bool,
+    /// A seed scan is running, and when the last one ended. The scan runs
+    /// whenever a private billfold says one is due, at most once a minute,
+    /// so one that failed offline is tried again and never in a loop.
+    private_scanning: bool,
+    private_scan_ended: Option<std::time::Instant>,
+    /// What that look found, said on the next billfold and then dropped.
+    private_recovered: Option<Result<String, String>>,
     /// Set while a prompt is up: the channel the waiting worker is blocked on.
     /// Answering it is the only thing that unblocks that worker, so every path
     /// that leaves a prompt must send something.
@@ -949,6 +1000,7 @@ impl App {
             activating: false,
             mods: winit::keyboard::ModifiersState::empty(),
             setup_phrase: None,
+            setup_mode: None,
             restore_source: None,
             restore_bytes: None,
             sheet: None,
@@ -958,6 +1010,15 @@ impl App {
             camera: kenter_ui::CameraView::Off,
             frame: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            private_cancel: Arc::new(AtomicBool::new(true)),
+            private_request: None,
+            private_pay: None,
+            private_redeem: None,
+            private_redeem_fee: None,
+            private_recover_pending: false,
+            private_scanning: false,
+            private_scan_ended: None,
+            private_recovered: None,
             reply: None,
             session: None,
             creds: None,
@@ -973,6 +1034,11 @@ impl App {
     /// different shape, and a stale hover would highlight whatever element
     /// inherited that node id.
     fn show(&mut self, screen: Screen) {
+        // The watch on a private request belongs to its page: leaving the
+        // page by any route stops it.
+        if !matches!(screen, Screen::PrivateReceive(_)) {
+            self.private_cancel.store(true, Ordering::Relaxed);
+        }
         // A camera must not outlive the screen that owns it. Leaving the
         // paper flow by any route - Back, the nav bar, a worker finishing
         // - releases the device here, so no exit has to remember to.
@@ -1031,6 +1097,12 @@ impl App {
                     | SetupState::CardErase { .. }
             ),
             Screen::Deposit(DepositView { state }) => matches!(state, DepositState::Form { .. }),
+            Screen::PrivateReceive(v) => matches!(v.state, PrivateReceiveState::Form { .. }),
+            Screen::PrivatePay(v) => matches!(v.state, kenter_ui::PrivatePayState::Entry { .. }),
+            Screen::PrivateRedeem(v) => matches!(
+                v.state,
+                kenter_ui::PrivateRedeemState::Amount { .. } | kenter_ui::PrivateRedeemState::Destination { .. }
+            ),
             Screen::Pay(PayView { state }) => matches!(state, PayState::Address { .. }),
             Screen::Settings(v) => v.rpc_edit.as_ref().is_some_and(|e| !e.busy),
             Screen::Redeem(RedeemView { state }) => {
@@ -1145,6 +1217,9 @@ impl App {
                 let (spend, pairs) = (*spend, *pairs);
                 self.show_deposit_form(spend, pairs, None);
             }
+            Screen::PrivateReceive(_) => self.private_receive_typed(),
+            Screen::PrivatePay(_) => self.private_pay_typed(None),
+            Screen::PrivateRedeem(_) => self.private_redeem_typed(None),
             Screen::Settings(v) if v.rpc_edit.is_some() => {
                 let mut v = v.clone();
                 if let Some(e) = v.rpc_edit.as_mut() {
@@ -1234,6 +1309,394 @@ impl App {
     }
 
     /// Open the deposit form, empty, and ask the roster how many nodes it has.
+    /// The Deposit page of whichever kind of wallet this is.
+    fn open_deposit(&mut self) {
+        if self.wallet.private {
+            self.show_private_deposit(0, 1, PrivateDepositState::Form { error: None });
+        } else {
+            self.open_deposit_form();
+        }
+    }
+
+    fn show_private_deposit(&mut self, selected: usize, count: u32, state: PrivateDepositState) {
+        let from = self.shown_account();
+        self.show(Screen::PrivateDeposit(private_jobs::deposit_view(selected, count, from, state)));
+    }
+
+    /// The private deposit page's own actions. Picking and counting stay
+    /// on the form; Deposit starts the worker.
+    fn private_deposit_step(&mut self, action: Action) -> bool {
+        let Screen::PrivateDeposit(view) = &self.screen else {
+            return false;
+        };
+        let (selected, count) = (view.selected, view.count);
+        match (view.state.clone(), action) {
+            (PrivateDepositState::Form { .. }, Action::PickDenomination(i)) => {
+                self.show_private_deposit(i, count, PrivateDepositState::Form { error: None });
+            }
+            (PrivateDepositState::Form { .. }, Action::FewerNotes) => {
+                self.show_private_deposit(selected, count.saturating_sub(1), PrivateDepositState::Form { error: None });
+            }
+            (PrivateDepositState::Form { .. }, Action::MoreNotes) => {
+                self.show_private_deposit(selected, count + 1, PrivateDepositState::Form { error: None });
+            }
+            (PrivateDepositState::Form { .. }, Action::Deposit | Action::Confirm) => {
+                self.start_private_deposit(selected, count);
+            }
+            (PrivateDepositState::Done { .. } | PrivateDepositState::Failed { .. }, Action::Continue) => {
+                self.show_private_deposit(selected, count, PrivateDepositState::Form { error: None });
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn start_private_deposit(&mut self, selected: usize, count: u32) {
+        let entries = kenter_ui::private_wallet::deposit_entries();
+        let Some(entry) = entries.get(selected).copied() else {
+            let error = Some("this build lists no private contracts".into());
+            self.show_private_deposit(selected, count, PrivateDepositState::Form { error });
+            return;
+        };
+        let (Some(creds), Some(session)) = (self.creds.clone(), self.session_creds()) else {
+            let error = Some("unlock first".into());
+            self.show_private_deposit(selected, count, PrivateDepositState::Form { error });
+            return;
+        };
+        let count = count.clamp(1, kenter_ui::MAX_DEPOSIT_NOTES);
+        let working = PrivateDepositState::Working { landed: 0, total: count, what: "starting".into() };
+        self.show_private_deposit(selected, count, working);
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Runtime::new() else {
+                return;
+            };
+            let state = rt.block_on(private_jobs::deposit_job(&proxy, creds, session, entry, count));
+            let _ = proxy.send_event(UiEvent::PrivateDeposit(state));
+        });
+    }
+
+    fn show_private_receive(&mut self, state: PrivateReceiveState) {
+        self.show(Screen::PrivateReceive(kenter_ui::PrivateReceiveView {
+            notice: kenter_ui::private_wallet::notice().into(),
+            state,
+        }));
+    }
+
+    /// The Accept page of a private wallet: the request still outstanding,
+    /// watched again, or a fresh form.
+    fn open_private_receive(&mut self) {
+        match self.private_request.clone() {
+            Some((state @ PrivateReceiveState::Ready { paid, notes, .. }, asked)) if paid < notes => {
+                self.show_private_receive(state);
+                self.watch_private_request(asked);
+            }
+            _ => self.private_receive_form(None),
+        }
+    }
+
+    fn private_receive_form(&mut self, error: Option<String>) {
+        self.entry = Zeroizing::new(String::new());
+        self.show_private_receive(PrivateReceiveState::Form { typed: String::new(), split: None, error });
+    }
+
+    /// The form, redrawn as the amount is typed: how it splits, or why not.
+    fn private_receive_typed(&mut self) {
+        let typed = self.entry.to_string();
+        let split = if typed.trim().is_empty() {
+            Ok(None)
+        } else {
+            kenter_ui::private_wallet::split_typed(&typed, &kenter_ui::private_wallet::entries())
+                .map(|p| Some(kenter_ui::private_wallet::split_label(&p)))
+        };
+        let (split, error) = match split {
+            Ok(s) => (s, None),
+            Err(e) => (None, Some(e)),
+        };
+        self.show_private_receive(PrivateReceiveState::Form { typed, split, error });
+    }
+
+    fn private_receive_step(&mut self, action: Action) -> bool {
+        let Screen::PrivateReceive(view) = &self.screen else {
+            return false;
+        };
+        match (view.state.clone(), action) {
+            (PrivateReceiveState::Form { .. }, Action::Confirm) => self.start_private_request(),
+            (PrivateReceiveState::Ready { .. } | PrivateReceiveState::Failed { .. }, Action::NewReceive) => {
+                self.private_request = None;
+                self.private_receive_form(None);
+            }
+            (PrivateReceiveState::Ready { request, .. }, Action::Copy) => {
+                let copied = arboard::Clipboard::new().and_then(|mut c| c.set_text(request)).is_ok();
+                if let Screen::PrivateReceive(v) = &self.screen {
+                    if let PrivateReceiveState::Ready { .. } = &v.state {
+                        let mut state = v.state.clone();
+                        if let PrivateReceiveState::Ready { copied: c, .. } = &mut state {
+                            *c = copied;
+                        }
+                        self.show_private_receive(state);
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn start_private_request(&mut self) {
+        let entries = kenter_ui::private_wallet::entries();
+        let pieces = match kenter_ui::private_wallet::split_typed(&self.entry, &entries) {
+            Ok(p) => p,
+            Err(e) => return self.private_receive_typed_error(e),
+        };
+        let (Some(creds), Some(session)) = (self.creds.clone(), self.session_creds()) else {
+            return self.private_receive_typed_error("unlock first".into());
+        };
+        let total: u64 = pieces.iter().map(|e| e.denomination).sum();
+        let total = kenter_ui::private_wallet::fmt_short(total, &pieces[0]);
+        let split = kenter_ui::private_wallet::split_label(&pieces);
+        let notes = pieces.len() as u32;
+        self.show_private_receive(PrivateReceiveState::Working {
+            what: format!("making {notes} note{} and keeping them", if notes == 1 { "" } else { "s" }),
+        });
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Runtime::new() else {
+                return;
+            };
+            let event = match rt.block_on(private_jobs::make_request(creds, session, pieces)) {
+                Ok(made) => UiEvent::PrivateRequestMade {
+                    state: PrivateReceiveState::Ready {
+                        request: made.request,
+                        total,
+                        split,
+                        notes,
+                        paid: 0,
+                        status: "waiting for the payer".into(),
+                        copied: false,
+                    },
+                    asked: made.asked,
+                },
+                Err(message) => UiEvent::PrivateReceive(PrivateReceiveState::Failed { message }),
+            };
+            let _ = proxy.send_event(event);
+        });
+    }
+
+    fn private_receive_typed_error(&mut self, error: String) {
+        let typed = self.entry.to_string();
+        self.show_private_receive(PrivateReceiveState::Form { typed, split: None, error: Some(error) });
+    }
+
+    /// Starts the watch on a request, stopping any earlier one.
+    fn watch_private_request(&mut self, asked: Vec<(kenter_client::network::PrivateEntry, [u8; 32])>) {
+        let Some(creds) = self.creds.clone() else { return };
+        self.private_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.private_cancel = cancel.clone();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || private_jobs::watch_request(proxy, cancel, creds, asked));
+    }
+
+    fn show_private_pay(&mut self, state: kenter_ui::PrivatePayState) {
+        self.show(Screen::PrivatePay(kenter_ui::PrivatePayView {
+            notice: kenter_ui::private_wallet::notice().into(),
+            state,
+        }));
+    }
+
+    /// The pay page, empty. The request text is kept in `entry` while it
+    /// is pasted, as any typed field is.
+    fn open_private_pay(&mut self) {
+        self.private_pay = None;
+        self.entry = Zeroizing::new(String::new());
+        self.show_private_pay(kenter_ui::PrivatePayState::Entry { shown: String::new(), error: None });
+    }
+
+    /// What the request field shows: the start of it and its length. A
+    /// request is hundreds of characters, and the check that follows says
+    /// what it asks for in words.
+    fn private_pay_typed(&mut self, error: Option<String>) {
+        let text = self.entry.to_string();
+        let shown = if text.chars().count() > 48 {
+            format!("{}\u{2026} ({} characters)", text.chars().take(40).collect::<String>(), text.chars().count())
+        } else {
+            text
+        };
+        self.show_private_pay(kenter_ui::PrivatePayState::Entry { shown, error });
+    }
+
+    fn private_pay_step(&mut self, action: Action) -> bool {
+        use kenter_ui::PrivatePayState;
+        let Screen::PrivatePay(view) = &self.screen else {
+            return false;
+        };
+        match (view.state.clone(), action) {
+            (PrivatePayState::Entry { .. }, Action::Paste) => self.paste(),
+            (PrivatePayState::Entry { .. }, Action::Confirm) => self.check_private_request(),
+            (PrivatePayState::Failed { .. }, Action::Continue) => self.check_private_request(),
+            (PrivatePayState::Review { can_pay: true, .. }, Action::Confirm) => self.start_private_payment(),
+            // Back from a review returns to the request, not the billfold.
+            (PrivatePayState::Review { .. }, Action::Back) => self.private_pay_typed(None),
+            _ => return false,
+        }
+        true
+    }
+
+    fn check_private_request(&mut self) {
+        let Some(creds) = self.creds.clone() else {
+            return self.private_pay_typed(Some("unlock first".into()));
+        };
+        let text = self.entry.to_string();
+        if text.trim().is_empty() {
+            return self.private_pay_typed(Some("paste a request first".into()));
+        }
+        self.show_private_pay(kenter_ui::PrivatePayState::Checking);
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Runtime::new() else {
+                return;
+            };
+            let checked = rt
+                .block_on(private_jobs::check_request(creds, &text))
+                .map(|c| (c.request, c.state, c.pay));
+            let _ = proxy.send_event(UiEvent::PrivateChecked(checked));
+        });
+    }
+
+    fn start_private_payment(&mut self) {
+        let (Some(creds), Some(session), Some((request, pay))) =
+            (self.creds.clone(), self.session_creds(), self.private_pay.clone())
+        else {
+            return self.private_pay_typed(Some("unlock first".into()));
+        };
+        let total = pay.len() as u32;
+        self.show_private_pay(kenter_ui::PrivatePayState::Working { done: 0, total, what: "starting".into() });
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Runtime::new() else {
+                return;
+            };
+            let state = rt.block_on(private_jobs::pay_request(&proxy, creds, session, request, pay));
+            let _ = proxy.send_event(UiEvent::PrivatePay(state));
+        });
+    }
+
+    fn show_private_redeem(&mut self, state: kenter_ui::PrivateRedeemState) {
+        self.show(Screen::PrivateRedeem(kenter_ui::PrivateRedeemView {
+            notice: kenter_ui::private_wallet::notice().into(),
+            state,
+        }));
+    }
+
+    fn open_private_redeem(&mut self) {
+        self.private_redeem = None;
+        self.entry = Zeroizing::new(String::new());
+        self.show_private_redeem(kenter_ui::PrivateRedeemState::Amount { typed: String::new(), picked: None, error: None });
+    }
+
+    /// The field being typed, redrawn: the amount, or the account.
+    fn private_redeem_typed(&mut self, error: Option<String>) {
+        use kenter_ui::PrivateRedeemState;
+        let Screen::PrivateRedeem(view) = &self.screen else { return };
+        let typed = self.entry.to_string();
+        let state = match view.state.clone() {
+            PrivateRedeemState::Destination { amount, .. } => PrivateRedeemState::Destination { amount, typed, error },
+            _ => PrivateRedeemState::Amount { typed, picked: None, error },
+        };
+        self.show_private_redeem(state);
+    }
+
+    fn private_redeem_step(&mut self, action: Action) -> bool {
+        use kenter_ui::PrivateRedeemState;
+        let Screen::PrivateRedeem(view) = &self.screen else {
+            return false;
+        };
+        match (view.state.clone(), action) {
+            (PrivateRedeemState::Amount { .. }, Action::Confirm) => {
+                let Some(creds) = self.creds.clone() else {
+                    self.private_redeem_typed(Some("unlock first".into()));
+                    return true;
+                };
+                let typed = self.entry.to_string();
+                self.show_private_redeem(PrivateRedeemState::Working {
+                    done: 0,
+                    total: 0,
+                    what: "reading the contracts and picking notes".into(),
+                });
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let Ok(rt) = tokio::runtime::Runtime::new() else {
+                        return;
+                    };
+                    let picked = rt.block_on(private_jobs::pick_for(creds, &typed));
+                    let _ = proxy.send_event(UiEvent::PrivatePicked(picked));
+                });
+            }
+            (PrivateRedeemState::Destination { .. }, Action::UseOwnAccount) => {
+                if let Some(own) = self.shown_account() {
+                    self.entry = Zeroizing::new(own);
+                }
+                self.private_redeem_typed(None);
+            }
+            (PrivateRedeemState::Destination { .. }, Action::Paste) => self.paste(),
+            (PrivateRedeemState::Destination { .. }, Action::Back) => self.open_private_redeem(),
+            (PrivateRedeemState::Destination { amount, .. }, Action::Confirm) => {
+                let to = self.entry.trim().to_string();
+                if let Err(e) = kenter_wallet::private_notes::recipient(&to) {
+                    self.private_redeem_typed(Some(e.to_string()));
+                    return true;
+                }
+                let fee = self.private_redeem_fee.clone();
+                let card = kenter_ui::private_wallet::card_custody()
+                    .then(|| kenter_ui::private_wallet::card_line(self.private_redeem.as_ref().map_or(0, Vec::len)));
+                self.show_private_redeem(PrivateRedeemState::Review { amount, to, fee, card });
+            }
+            (PrivateRedeemState::Review { amount, .. }, Action::Back) => {
+                let typed = self.entry.to_string();
+                self.show_private_redeem(PrivateRedeemState::Destination { amount, typed, error: None });
+            }
+            (PrivateRedeemState::Review { to, .. }, Action::Confirm) => {
+                let (Some(creds), Some(session), Some(ids)) =
+                    (self.creds.clone(), self.session_creds(), self.private_redeem.clone())
+                else {
+                    self.private_redeem_typed(Some("unlock first".into()));
+                    return true;
+                };
+                let total = ids.len() as u32;
+                self.show_private_redeem(PrivateRedeemState::Working { done: 0, total, what: "starting".into() });
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let Ok(rt) = tokio::runtime::Runtime::new() else {
+                        return;
+                    };
+                    let state = rt.block_on(private_jobs::redeem_notes(&proxy, creds, session, ids, to));
+                    let _ = proxy.send_event(UiEvent::PrivateRedeem(state));
+                });
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Looks for a restored private wallet's notes from the seed, then
+    /// shows the billfold. Seconds to minutes: every index up to the gap,
+    /// in every contract.
+    fn recover_private_notes(&mut self) {
+        let (Some(creds), Some(session)) = (self.creds.clone(), self.session_creds()) else {
+            return;
+        };
+        self.private_scanning = true;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Runtime::new() else {
+                return;
+            };
+            let found = rt.block_on(private_jobs::recover(creds, session));
+            let _ = proxy.send_event(UiEvent::PrivateRecovered(found));
+        });
+    }
+
     fn open_deposit_form(&mut self) {
         self.entry = Zeroizing::new(String::new());
         self.show_deposit_form(false, 3, None);
@@ -1613,7 +2076,7 @@ impl App {
         }
         match index {
             1 => self.open_account(),
-            2 => self.open_deposit_form(),
+            2 => self.open_deposit(),
             3 => self.act(Action::Receive),
             4 => self.open_settings(),
             _ => {
@@ -1876,8 +2339,10 @@ impl App {
             what: "setting up your account".into(),
         });
         let proxy = self.proxy.clone();
+        let mode = self.setup_mode;
+        let restoring = std::mem::take(&mut self.private_recover_pending);
         std::thread::spawn(move || {
-            let r = kenter_ui::card_setup::provision(pin.as_bytes());
+            let r = kenter_ui::card_setup::provision_as(pin.as_bytes(), mode, restoring);
             let _ = proxy.send_event(UiEvent::CardReady(r));
         });
     }
@@ -1889,10 +2354,52 @@ impl App {
         let state = state.clone();
         match (state, action) {
             (SetupState::Start, Action::NewWallet) => {
-                // Where the key lives comes before anything else a new wallet
-                // asks, because it decides what the later steps even are and
-                // cannot be changed afterwards without moving every note.
-                self.setup(self.custody_state(None));
+                // The kind of wallet first, where the build offers private
+                // mode. Then where the key lives, because it decides what
+                // the later steps even are and cannot be changed afterwards
+                // without moving every note.
+                self.setup_mode = None;
+                if private_offered() {
+                    self.setup(SetupState::Mode { restoring: false });
+                } else {
+                    self.setup(self.custody_state(None));
+                }
+            }
+            (SetupState::Mode { .. }, Action::UseStandard) => {
+                self.setup_mode = Some(kenter_wallet::WalletMode::Standard);
+                if self.setup_phrase.is_some() {
+                    self.after_restore_phrase();
+                } else {
+                    self.setup(self.custody_state(None));
+                }
+            }
+            (SetupState::Mode { restoring }, Action::UsePrivate) => {
+                // Then where the key lives, as for a standard wallet: a
+                // card holds private note keys too.
+                self.setup_mode = Some(kenter_wallet::WalletMode::Private);
+                // A phrase with no file: the seed is the whole backup, so
+                // the notes are looked for once the wallet is open.
+                self.private_recover_pending = restoring;
+                if self.setup_phrase.is_some() {
+                    self.after_restore_phrase();
+                } else {
+                    self.setup(self.custody_state(None));
+                }
+            }
+            (SetupState::Mode { restoring }, Action::Back) => {
+                self.setup_mode = None;
+                self.private_recover_pending = false;
+                if restoring {
+                    self.setup_phrase = None;
+                    self.setup(SetupState::Restore {
+                        entered: 0,
+                        error: None,
+                        file: self.restore_source.clone(),
+                        paper: self.paper_summary(),
+                    });
+                } else {
+                    self.setup(SetupState::Start);
+                }
             }
             (SetupState::Custody { .. }, Action::CheckCard) => {
                 self.setup(self.custody_state(None));
@@ -2179,8 +2686,13 @@ impl App {
                 }
             }
 
-            (SetupState::Custody { .. }, Action::Back) => {
-                self.setup(SetupState::Start);
+            (SetupState::Custody { restoring, .. }, Action::Back) => {
+                if private_offered() && self.setup_mode.is_some() {
+                    self.setup_mode = None;
+                    self.setup(SetupState::Mode { restoring });
+                } else {
+                    self.setup(SetupState::Start);
+                }
             }
             (SetupState::Start, Action::RestoreWallet) => {
                 self.setup(SetupState::Restore {
@@ -2350,27 +2862,14 @@ impl App {
                     }
                 }
                 self.setup_phrase = Some(Zeroizing::new(phrase));
-
-                // A software wallet cannot become a card wallet by moving
-                // its seed: a card derives the store and backup keys
-                // through BIP85, so the same words on a card are a
-                // *different wallet* that cannot read these notes
-                // (see `docs/architecture/custody.md`). So the choice is
-                // offered only when it is real - a card-rooted file, or no
-                // file at all, where nothing here knows which kind these
-                // words were.
-                let offer_card = match self.restored_origin() {
-                    Some((card_rooted, _)) => card_rooted,
-                    None => true,
-                };
-                if offer_card {
-                    self.setup(self.custody_state(None));
-                } else {
-                    self.setup(SetupState::Passphrase {
-                        entered: 0,
-                        error: None,
-                    });
+                // Which kind the wallet was: a backup file says (it carries
+                // the mode), so the question is asked only without one.
+                if private_offered() && self.restored_origin().is_none() {
+                    self.setup_mode = None;
+                    self.setup(SetupState::Mode { restoring: true });
+                    return true;
                 }
+                self.after_restore_phrase();
             }
 
             (SetupState::Restore { .. }, Action::ChooseBackupFile) => {
@@ -2422,6 +2921,7 @@ impl App {
             | (SetupState::Restore { .. }, Action::Cancel) => {
                 self.setup_pass = None;
                 self.setup_phrase = None;
+                self.setup_mode = None;
                 self.restore_source = None;
                 self.restore_bytes = None;
                 self.sheet = None;
@@ -2612,7 +3112,15 @@ impl App {
                     kenter_wallet::FileStore::open(&dir, creds).map_err(|e| e.to_string())?;
                 let contents =
                     kenter_ui::backup::open(&backup.key, &backup.fingerprint, &bytes)?;
+                // The kind first, so nothing is written to a wallet the
+                // file does not fit; then both kinds of note.
+                kenter_wallet::backup::settle_mode(&mut store, &contents)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let report = kenter_wallet::backup::restore(&mut store, &contents)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let private = kenter_wallet::backup::restore_private(&mut store, &contents.private)
                     .await
                     .map_err(|e| e.to_string())?;
                 // The file the notes came out of is this wallet's backup.
@@ -2620,7 +3128,7 @@ impl App {
                 // about every note it has just handed back, which is false
                 // and is the worst possible moment to be wrong.
                 kenter_ui::backup::adopt(&mut store, &contents, whence).await?;
-                Ok(report.tokens_added)
+                Ok(report.tokens_added + private.notes_added)
             });
             if let Err(e) = &outcome {
                 eprintln!("kenter: could not restore the notes: {e}");
@@ -2630,6 +3138,30 @@ impl App {
     }
 
     /// Write the vault. Argon2 makes this slow enough to matter.
+    /// After a restore's phrase, and its kind if asked: where the key goes.
+    fn after_restore_phrase(&mut self) {
+        // A software wallet cannot become a card wallet by moving
+        // its seed: a card derives the store and backup keys
+        // through BIP85, so the same words on a card are a
+        // *different wallet* that cannot read these notes
+        // (see `docs/architecture/custody.md`). So the choice is
+        // offered only when it is real - a card-rooted file, or no
+        // file at all, where nothing here knows which kind these
+        // words were.
+        let offer_card = match self.restored_origin() {
+            Some((card_rooted, _)) => card_rooted,
+            None => true,
+        };
+        if offer_card {
+            self.setup(self.custody_state(None));
+        } else {
+            self.setup(SetupState::Passphrase {
+                entered: 0,
+                error: None,
+            });
+        }
+    }
+
     fn finish_setup(&mut self) {
         let (Some(pass), Some(phrase)) = (&self.setup_pass, &self.setup_phrase) else {
             self.setup(SetupState::Failed {
@@ -2639,6 +3171,8 @@ impl App {
         };
         let pass = pass.clone();
         let phrase = phrase.clone();
+        let mode = self.setup_mode;
+        let restoring = std::mem::take(&mut self.private_recover_pending);
         let proxy = self.proxy.clone();
         // How this wallet derives, from the backup header rather than from
         // a question: a card wallet rebuilt as a software one is silently
@@ -2653,7 +3187,15 @@ impl App {
             what: "writing the vault".into(),
         });
         std::thread::spawn(move || {
-            let state = match setup::create_as(pass.as_bytes(), &phrase, custody) {
+            // The kind of wallet goes into the store with the vault, so a
+            // wallet closed before its first unlock is still that kind.
+            let made = setup::create_as(pass.as_bytes(), &phrase, custody).and_then(|address| {
+                match mode {
+                    Some(m) => setup::record_mode(pass.as_bytes(), m, restoring).map(|()| address),
+                    None => Ok(address),
+                }
+            });
+            let state = match made {
                 Ok(address) => SetupState::Activate {
                     address,
                     copied: false,
@@ -4234,6 +4776,10 @@ impl App {
     /// the idle page and the button that starts it deliberately. Arriving at
     /// a page must not demand a passphrase for the arrival itself.
     fn open_receive(&mut self) {
+        if self.wallet.private {
+            self.open_private_receive();
+            return;
+        }
         match (receive::readiness(), self.session.is_some()) {
             (Err(reason), _) => self.show(Screen::Receive(ReceiveView::failed(reason))),
             (Ok(hint), false) => self.show(Screen::Receive(ReceiveView::idle(&hint))),
@@ -4324,6 +4870,10 @@ impl App {
         if self.setup_step(action)
             || self.setup_scan_step(action)
             || self.deposit_step(action)
+            || self.private_deposit_step(action)
+            || self.private_receive_step(action)
+            || self.private_pay_step(action)
+            || self.private_redeem_step(action)
             || self.pay_step(action)
             || self.redeem_step(action)
             || self.rpc_step(action)
@@ -4344,6 +4894,10 @@ impl App {
             Action::SaveBackup => self.save_backup(),
             Action::RestoreBackup => self.restore_backup(),
             Action::Receive => self.open_receive(),
+            Action::PayRequest => self.open_private_pay(),
+            Action::RedeemAmount => self.open_private_redeem(),
+            // Outside a field that takes it, there is nowhere to paste to.
+            Action::Paste => {}
             // The inbox watch is stopped on the way in. It reports a Ready
             // state every poll, and Standing is a Receive screen, so leaving
             // it running would paint the rotating tag back over this page a
@@ -4376,6 +4930,8 @@ impl App {
                 self.show_gate(None);
             }
             Action::UseSoftware
+            | Action::UseStandard
+            | Action::UsePrivate
             | Action::UseCard
             | Action::CheckCard
             | Action::SkipDuress
@@ -4443,6 +4999,9 @@ impl App {
             | Action::Reveal
             | Action::Continue
             | Action::Deposit
+            | Action::PickDenomination(_)
+            | Action::FewerNotes
+            | Action::MoreNotes
             | Action::ToggleMode
             | Action::CyclePairs
             | Action::ExportNote
@@ -4565,7 +5124,30 @@ impl ApplicationHandler<UiEvent> for App {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UiEvent) {
         match event {
-            UiEvent::Wallet(view) => {
+            UiEvent::Wallet(mut view) => {
+                if let Some(found) = self.private_recovered.take() {
+                    view.said = Some(match found {
+                        Ok(said) => said,
+                        Err(e) => format!("could not look for your notes from the recovery phrase: {e}"),
+                    });
+                }
+                // A restored private wallet looks for its notes before it
+                // makes a new one, and keeps trying until it has.
+                if view.private && view.scan_due {
+                    let rested = self.private_scan_ended.is_none_or(|t| t.elapsed().as_secs() >= 60);
+                    if !self.private_scanning && rested {
+                        self.recover_private_notes();
+                    }
+                    if view.said.is_none() {
+                        view.said = Some(if self.private_scanning {
+                            "looking for your notes from the recovery phrase; Accept and Deposit wait for it".into()
+                        } else {
+                            "your notes have not yet been looked for from the recovery phrase; \
+                             it is tried again on the next refresh"
+                                .into()
+                        });
+                    }
+                }
                 self.loading = false;
                 self.wallet = view.clone();
                 // Only take over the screen if the wallet is what is showing —
@@ -4745,6 +5327,125 @@ impl ApplicationHandler<UiEvent> for App {
                 {
                     let (spend, pairs, error) = (*spend, *pairs, error.clone());
                     self.show_deposit_form(spend, pairs, error);
+                }
+            }
+
+            UiEvent::PrivateDeposit(state) => {
+                // Only while the holder is still on the page.
+                if let Screen::PrivateDeposit(view) = &self.screen {
+                    let (selected, count) = (view.selected, view.count);
+                    let finished = !matches!(state, PrivateDepositState::Working { .. });
+                    self.show_private_deposit(selected, count, state);
+                    if finished {
+                        // Landed notes show at once, and a failure's
+                        // kept notes are settled by the sync.
+                        self.refresh();
+                    }
+                }
+            }
+
+            UiEvent::PrivateRequestMade { state, asked } => {
+                // Kept whether or not the holder is still looking: the
+                // notes exist, and the Accept page shows this request next.
+                self.private_request = Some((state.clone(), asked.clone()));
+                if matches!(self.screen, Screen::PrivateReceive(_)) {
+                    self.show_private_receive(state);
+                    self.watch_private_request(asked);
+                }
+            }
+
+            UiEvent::PrivateChecked(checked) => {
+                if matches!(self.screen, Screen::PrivatePay(_)) {
+                    match checked {
+                        Ok((request, state, pay)) => {
+                            self.private_pay = Some((request, pay));
+                            self.show_private_pay(state);
+                        }
+                        Err(e) => self.private_pay_typed(Some(e)),
+                    }
+                }
+            }
+
+            UiEvent::PrivatePay(state) => {
+                if matches!(self.screen, Screen::PrivatePay(_)) {
+                    let finished = !matches!(state, kenter_ui::PrivatePayState::Working { .. });
+                    self.show_private_pay(state);
+                    if finished {
+                        self.private_pay = None;
+                        self.refresh();
+                    }
+                }
+            }
+
+            UiEvent::PrivatePicked(picked) => {
+                if matches!(self.screen, Screen::PrivateRedeem(_)) {
+                    match picked {
+                        Ok((ids, label, amount, relayed)) => {
+                            self.private_redeem = Some(ids);
+                            self.private_redeem_fee = relayed;
+                            self.entry = Zeroizing::new(String::new());
+                            self.show_private_redeem(kenter_ui::PrivateRedeemState::Destination {
+                                amount: format!("{amount} ({label})"),
+                                typed: String::new(),
+                                error: None,
+                            });
+                        }
+                        Err(e) => {
+                            let typed = self.entry.to_string();
+                            self.show_private_redeem(kenter_ui::PrivateRedeemState::Amount {
+                                typed,
+                                picked: None,
+                                error: Some(e),
+                            });
+                        }
+                    }
+                }
+            }
+
+            UiEvent::PrivateRedeem(state) => {
+                if matches!(self.screen, Screen::PrivateRedeem(_)) {
+                    let finished = !matches!(state, kenter_ui::PrivateRedeemState::Working { .. });
+                    self.show_private_redeem(state);
+                    if finished {
+                        self.private_redeem = None;
+                        self.refresh();
+                    }
+                }
+            }
+
+            UiEvent::PrivateRecovered(found) => {
+                self.private_scanning = false;
+                self.private_scan_ended = Some(std::time::Instant::now());
+                match &found {
+                    Ok(said) => eprintln!("kenter: {said}"),
+                    Err(e) => eprintln!("kenter: could not look for private notes: {e}"),
+                }
+                self.private_recovered = Some(found);
+                self.refresh();
+            }
+
+            UiEvent::PrivateReceive(state) => {
+                if matches!(self.screen, Screen::PrivateReceive(_)) {
+                    self.show_private_receive(state);
+                }
+            }
+
+            UiEvent::PrivateReceivePaid { paid, status } => {
+                let mut changed = false;
+                if let Some((PrivateReceiveState::Ready { paid: p, status: s, .. }, _)) = &mut self.private_request {
+                    if let Some(n) = paid {
+                        changed = *p != n;
+                        *p = n;
+                    }
+                    *s = status;
+                }
+                if let (Screen::PrivateReceive(_), Some((state, _))) = (&self.screen, &self.private_request) {
+                    let state = state.clone();
+                    self.show_private_receive(state);
+                }
+                if changed {
+                    // A note landed: the billfold counts it.
+                    self.refresh();
                 }
             }
 

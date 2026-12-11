@@ -116,7 +116,11 @@ const CONTESTED_FEE_FLAT: i64 = 20_000;
 /// wrapped to a small one, which is the harmless direction but is not a
 /// thing that should happen quietly either.
 pub const DEFAULT_MAX_RESOURCE_FEE: u64 = 50_000_000;
-const TX_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a sent transaction is waited for. It must outlast the window in
+/// which the transaction can still be included (`VALIDITY_SECONDS`): giving
+/// up sooner reports a timeout while the transaction may yet land, and the
+/// caller cannot tell "failed" from "not known yet".
+const TX_TIMEOUT: Duration = Duration::from_secs(TxBuilder::VALIDITY_SECONDS + 20);
 
 /// What a simulation says a call would cost on the network.
 ///
@@ -883,7 +887,7 @@ impl TxBuilder {
     /// signing means a PIN and a round trip to the reader, so a minute
     /// is uncomfortably tight; two is still short enough that "later"
     /// is not a strategy.
-    const VALIDITY_SECONDS: u64 = 120;
+    pub const VALIDITY_SECONDS: u64 = 120;
 
     fn time_bounds() -> Preconditions {
         let now = std::time::SystemTime::now()

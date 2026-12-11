@@ -1,0 +1,21 @@
+[package]
+name = "kenter-private"
+description = "Kenter private mode: fixed-denomination escrow spent with a Noir proof"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# hazmat-address: the raw 32 bytes of an address, to hash a recipient into
+# a proof's context. Nothing is authenticated with them.
+soroban-sdk = { workspace = true, features = ["hazmat-address"] }
+soroban-poseidon = { workspace = true }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+rs-soroban-ultrahonk = { git = "https://github.com/NethermindEth/rs-soroban-ultrahonk", rev = "2d7e5f4" }
+sha2 = "0.10"

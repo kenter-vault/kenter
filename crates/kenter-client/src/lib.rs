@@ -3,6 +3,8 @@ pub mod beacon;
 pub mod error;
 pub mod mint;
 pub mod network;
+pub mod private;
+pub mod relayer;
 pub mod roster;
 pub mod rpc;
 pub mod tx;
@@ -17,6 +19,7 @@ pub use mint::{
     fallback_seed, selection_score, selection_seed,
 };
 pub use network::{NetworkConfig, Overrides, Profile};
+pub use private::{PrivateClient, PrivateState};
 pub use roster::{NodeInfo, RosterClient};
 pub use rpc::{Holdings, SorobanRpcClient};
 pub use tx::TxBuilder;

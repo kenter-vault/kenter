@@ -560,6 +560,72 @@ async fn provisioning_never_writes_over_a_backup_that_is_already_there() {
 /// sign for. Redemption pays *into* this account, so the shape of the loss
 /// is "your notes survived and the proceeds of the ones you had already
 /// spent did not".
+/// First run writes the kind of wallet into the store beside the vault,
+/// sealed under the keys the vault derives, and it never changes after.
+#[test]
+fn first_run_records_the_wallet_mode_in_the_store() {
+    use kenter_wallet::private_notes::PrivateStore;
+    use kenter_wallet::WalletMode;
+    let dir = scratch("mode");
+    let vault = dir.join("vault.json");
+    let wallet = dir.join("wallet");
+    kenter_ui::setup::create_at(&vault, b"a passphrase", PHRASE, kenter_vault::Custody::Software).unwrap();
+    kenter_ui::setup::record_mode_at(&vault, &wallet, b"a passphrase", WalletMode::Private, true).unwrap();
+    // Again with the same kind is fine; the other kind is refused.
+    kenter_ui::setup::record_mode_at(&vault, &wallet, b"a passphrase", WalletMode::Private, true).unwrap();
+    assert!(kenter_ui::setup::record_mode_at(&vault, &wallet, b"a passphrase", WalletMode::Standard, false).is_err());
+    // The wrong passphrase opens nothing.
+    assert!(kenter_ui::setup::record_mode_at(&vault, &wallet, b"not it", WalletMode::Private, true).is_err());
+
+    let mut soft = SoftVault::open(&vault).unwrap();
+    let custody = soft.custody().cloned();
+    let (creds, _) = kenter_ui::vault::session_credentials(&mut soft, custody.as_ref(), b"a passphrase").unwrap();
+    let store = FileStore::open(&wallet, creds).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    assert_eq!(rt.block_on(store.wallet_mode()).unwrap(), Some(WalletMode::Private));
+    // Restored from the phrase: the notes are looked for before any new one.
+    assert!(rt.block_on(store.seed_scan_due()).unwrap());
+}
+
+/// A private wallet's file comes back through the app's own restore: its
+/// notes, and its kind, so the restored wallet opens private.
+#[tokio::test]
+async fn a_private_wallets_file_restores_its_notes_and_its_kind() {
+    use kenter_wallet::private_notes::{NoteState, PrivateStore};
+    use kenter_wallet::WalletMode;
+    let old = scratch("priv-old");
+    let new = scratch("priv-new");
+    let file = old.join("kenter.kbk");
+
+    let (creds, key, fingerprint) = install(&old.join("vault.json"), b"pass");
+    let mut store = FileStore::open(&old.join("wallet"), creds).unwrap();
+    let c = "CCVARZR3INTYBVT6ODDK7M42GP4YWLNKJRT7TLECNVM2NR7B7OM6PBMC";
+    let notes = [
+        kenter_wallet::testing::private_note(2, c, 100_000_000, NoteState::Held),
+        kenter_wallet::testing::private_note(3, c, 100_000_000, NoteState::Pending),
+    ];
+    for n in &notes {
+        store.put_note(n).await.unwrap();
+    }
+    let bytes = kenter_wallet::backup::export_all(&mut store, &key, &SeedSource::software(&fingerprint), 9)
+        .await
+        .unwrap();
+    std::fs::write(&file, bytes).unwrap();
+
+    let (creds, key, fingerprint) = install(&new.join("vault.json"), b"another pass");
+    let mut fresh = FileStore::open(&new.join("wallet"), creds).unwrap();
+    kenter_ui::backup::restore_file(&mut fresh, &key, &fingerprint, &file).await.unwrap();
+    assert_eq!(fresh.wallet_mode().await.unwrap(), Some(WalletMode::Private));
+    // The file may be older than the last note.
+    assert!(fresh.seed_scan_due().await.unwrap());
+    let mut back: Vec<String> = fresh.notes().await.unwrap().iter().map(|n| n.id()).collect();
+    back.sort();
+    let mut want: Vec<String> = notes.iter().map(|n| n.id()).collect();
+    want.sort();
+    assert_eq!(back, want);
+    assert!(kenter_ui::private_wallet::is_private(&fresh).await);
+}
+
 #[tokio::test]
 async fn the_fee_paying_account_comes_back_from_the_phrase() {
     let first = scratch("acct-1");

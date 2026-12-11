@@ -1,0 +1,6 @@
+# The UltraHonk verifier crate needs Rust 1.92 or later. The rest of the
+# tree stays on 1.91.1 (see the file at the repository root).
+[toolchain]
+channel = "1.92.0"
+profile = "minimal"
+targets = ["wasm32v1-none"]

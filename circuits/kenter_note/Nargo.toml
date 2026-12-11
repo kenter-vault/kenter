@@ -1,0 +1,7 @@
+[package]
+name = "kenter_note"
+type = "bin"
+authors = [""]
+
+[dependencies]
+poseidon = { path = "../vendor/poseidon" }

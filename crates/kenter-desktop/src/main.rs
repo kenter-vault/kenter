@@ -9,6 +9,9 @@
 //! testbed convenience for exercising the token format offline; real notes
 //! come from `print-net`.
 
+mod private;
+mod prover;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -50,6 +53,8 @@ fn main() -> ExitCode {
         Some("balance") => cmd_balance(&args[2..]),
         Some("register") => cmd_register(&args[2..]),
         Some("spend-demo") => cmd_spend_demo(&args[2..]),
+        Some("prove-spend") => prover::cmd_prove_spend(&args[2..]),
+        Some("private") => private::cmd_private(&args[2..]),
         Some("help") | Some("--help") | Some("-h") | None => {
             print_usage();
             return ExitCode::SUCCESS;
@@ -555,12 +560,21 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
                 let seed = backup::SeedSource::software(&creds.fingerprint);
                 // The library's export: it reads the owner-index counter
                 // without advancing it.
-                let bytes = backup::export(&mut store, &creds.key, &seed, unix_now())
+                // Private-mode notes, waiting receive requests and the
+                // note counter go in with the tokens.
+                let private_notes = {
+                    use kenter_wallet::private_notes::PrivateStore;
+                    store.notes().await.map_err(|e| e.to_string())?.len()
+                };
+                let bytes = backup::export_all(&mut store, &creds.key, &seed, unix_now())
                     .await
                     .map_err(|e| e.to_string())?;
                 std::fs::write(&path, &bytes).map_err(|e| format!("writing {path}: {e}"))?;
 
                 println!("backed up {} token(s) -> {path}", tokens.len());
+                if private_notes > 0 {
+                    println!("  private : {private_notes} note(s)");
+                }
                 println!("  wallet  : {}", creds.fingerprint);
                 println!("  pending : {}", pending.len());
                 println!("  size    : {} bytes", bytes.len());
@@ -581,6 +595,9 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
                 // The library's restore: under the wallet lock, `backup::check`
                 // on each note, merge rather than replace, and the counter only
                 // moves forward.
+                // The kind first, so nothing is written to a wallet the file
+                // does not fit.
+                backup::settle_mode(&mut store, &contents).await.map_err(|e| e.to_string())?;
                 let report = backup::restore(&mut store, &contents)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -591,6 +608,21 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
                 }
                 for (id, why) in &report.rejected {
                     println!("  refused {}: {why}", short(id));
+                }
+                if !contents.private.is_empty() {
+                    let private = backup::restore_private(&mut store, &contents.private)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    println!(
+                        "  private : {} note(s) restored, {} already held",
+                        private.notes_added, private.notes_kept
+                    );
+                    // A backup's word on what is spent is as old as the
+                    // backup, so each contract's list is read now.
+                    if let Err(e) = private::refresh_after_restore(&mut store, &dir).await {
+                        println!("  private : could not check the notes against their contracts: {e}");
+                        println!("            run `kenter private notes --contract <C...>` before relying on the balance");
+                    }
                 }
                 println!("  wallet : {}", creds.fingerprint);
                 println!();
@@ -1160,6 +1192,8 @@ USAGE:
     kenter keygen  --vault <file.vault> [--label <name>]
     kenter keys    --vault <file.vault>
     kenter keycard <status | generate | sign --message <text>>
+    kenter prove-spend --inputs-file <Prover.toml> --out <dir>
+    kenter private <command> --contract <C...>     (private mode; `kenter private` lists the commands)
     kenter help
 
 SECRETS:

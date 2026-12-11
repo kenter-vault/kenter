@@ -1,0 +1,52 @@
+[package]
+name = "kenter-prover"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Makes the proof that spends a private-mode note. Runs Barretenberg's WebAssembly build inside this program."
+
+# Its own workspace, outside the repository's: it is built from files that
+# fetch.sh brings in, and the rest of the repository must build without them.
+[workspace]
+exclude = ["fetched"]
+
+[[bin]]
+name = "kenter-prover"
+path = "src/main.rs"
+
+[dependencies]
+# Runs the precompiled prover. No compiler in the shipped program: build.rs
+# compiles the wasm once, at build time.
+wasmtime = { version = "36", default-features = false, features = ["runtime", "threads", "std"] }
+# Noir's own crates, for the witness. Not on crates.io at this version.
+acvm = { path = "fetched/noir/acvm-repo/acvm" }
+bn254_blackbox_solver = { path = "fetched/noir/acvm-repo/bn254_blackbox_solver" }
+noirc_abi = { path = "fetched/noir/tooling/noirc_abi" }
+flate2 = "1"
+base64 = "0.22"
+serde_json = "1"
+getrandom = "0.2"
+zeroize = "1"
+
+[build-dependencies]
+wasmtime = { version = "36", default-features = false, features = ["cranelift", "runtime", "threads", "std", "parallel-compilation"] }
+flate2 = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+# The wallet's own hashes, compared here with Noir's: this is the one
+# place both are available.
+kenter-note = { path = "../kenter-note" }
+# The wallet builds the inputs; the tests here prove them.
+kenter-wallet = { path = "../kenter-wallet" }
+kenter-vault = { path = "../kenter-vault" }
+acvm = { path = "fetched/noir/acvm-repo/acvm" }
+ark-bn254 = "0.5"
+ark-ec = "0.5"
+ark-ff = "0.5"
+ark-std = { version = "0.5", features = ["std"] }
+getrandom = "0.2"
+
+[profile.release]
+opt-level = 2

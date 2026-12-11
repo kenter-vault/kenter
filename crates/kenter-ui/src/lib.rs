@@ -91,6 +91,12 @@ pub mod sheet;
 /// Redeeming a note.
 pub mod redemption;
 /// Loading a real wallet view from disk and the ledger.
+pub mod private_wallet;
+mod private_pages;
+pub use private_pages::{
+    PrivateDepositState, PrivateDepositView, PrivatePayState, PrivatePayView, PrivateReceiveState,
+    PrivateReceiveView, PrivateRedeemState, PrivateRedeemView, MAX_DEPOSIT_NOTES,
+};
 pub mod wallet;
 /// Resetting a wallet that cannot be opened.
 pub mod reset;
@@ -187,6 +193,17 @@ fn lbl(
 pub enum Action {
     /// Leave the wallet page for the receive flow.
     Receive,
+    /// Private deposit: pick the value of the notes, by its place in the
+    /// list.
+    PickDenomination(usize),
+    /// Private deposit: one note fewer, or one more.
+    FewerNotes,
+    MoreNotes,
+    /// Put the clipboard into the field being typed.
+    Paste,
+    /// Private billfold: pay a request, or redeem an amount.
+    PayRequest,
+    RedeemAmount,
     /// Open the standing pay tag: the one code that can be published ahead
     /// of the payer (owner-key index 0).
     ShowStanding,
@@ -197,6 +214,10 @@ pub enum Action {
     Unlock,
     /// First run: make a new wallet.
     NewWallet,
+    /// First run: a standard wallet, of printed notes.
+    UseStandard,
+    /// First run: a private wallet, of private-mode notes only.
+    UsePrivate,
     /// First run: keep the key on this computer, behind a passphrase.
     UseSoftware,
     /// First run: keep the key on a card.
@@ -575,6 +596,10 @@ pub enum NoteState {
     Disputed,
     /// Redeemed, or the ledger says the pointer moved away.
     Spent(&'static str),
+    /// A private note on its way: not in the tree yet, asked for and not yet
+    /// paid, or paid away and not yet landed. Not held, not done, and
+    /// nothing to do with it but wait.
+    Waiting(&'static str),
     /// The holder's own assertion that it is gone. An opinion, not a fact,
     /// and reversible — kept apart from [`NoteState::Spent`] for that reason.
     MarkedSpent,
@@ -611,7 +636,7 @@ impl NoteState {
             NoteState::Verifying => "verifying".into(),
             NoteState::Stalled => "stalled".into(),
             NoteState::Disputed => "amount disputed".into(),
-            NoteState::Spent(why) => (*why).to_string(),
+            NoteState::Spent(why) | NoteState::Waiting(why) => (*why).to_string(),
             NoteState::MarkedSpent => "marked spent".into(),
         }
     }
@@ -734,6 +759,20 @@ pub struct WalletView {
     pub disputed: Option<String>,
     /// The active token, when the build knows what its mint escrows.
     pub token: Option<TokenLine>,
+    /// A private wallet's billfold: its notes wear `note-card-private` and
+    /// have no verbs of their own (paying answers a request; redeeming
+    /// takes an amount).
+    pub private: bool,
+    /// The band above everything on a private screen, saying what private
+    /// does not hide yet. Not dismissible: it is true for as long as it is
+    /// shown.
+    pub notice: Option<String>,
+    /// A line on something that just happened to the whole wallet, such
+    /// as what a look for notes from the recovery phrase found. Shown once.
+    pub said: Option<String>,
+    /// A restored private wallet that has not yet looked for its notes
+    /// from the recovery phrase: no new note until it has.
+    pub scan_due: bool,
 }
 
 impl WalletView {
@@ -751,6 +790,10 @@ impl WalletView {
             backup: None,
             disputed: None,
             token: None,
+            private: false,
+            notice: None,
+            said: None,
+            scan_due: false,
         }
     }
 
@@ -829,6 +872,10 @@ impl WalletView {
             backup: None,
             disputed: None,
             token: None,
+            private: false,
+            notice: None,
+            said: None,
+            scan_due: false,
         }
     }
 
@@ -875,6 +922,14 @@ pub enum Screen {
     Settings(SettingsView),
     Account(AccountView),
     Deposit(DepositView),
+    /// A private wallet's deposit.
+    PrivateDeposit(PrivateDepositView),
+    /// A private wallet's Accept page.
+    PrivateReceive(PrivateReceiveView),
+    /// A private wallet paying a request.
+    PrivatePay(PrivatePayView),
+    /// A private wallet redeeming an amount.
+    PrivateRedeem(PrivateRedeemView),
     Pay(PayView),
     Redeem(RedeemView),
     /// First run. No nav, because nothing else is reachable yet.
@@ -913,10 +968,10 @@ impl Screen {
         match self {
             Screen::Wallet(_) => 0,
             Screen::Account(_) => 1,
-            Screen::Deposit(_) => 2,
-            Screen::Pay(_) => 0,
+            Screen::Deposit(_) | Screen::PrivateDeposit(_) => 2,
+            Screen::Pay(_) | Screen::PrivatePay(_) | Screen::PrivateRedeem(_) => 0,
             Screen::Redeem(_) => 0,
-            Screen::Receive(_) => 3,
+            Screen::Receive(_) | Screen::PrivateReceive(_) => 3,
             // Reached from Settings and stays lit there: paper is a
             // backup, and a holder who lands on it has not navigated away
             // from the page they pressed it on.
@@ -1026,6 +1081,8 @@ pub struct StalledPrint {
 /// page's job is to be read, not configured.
 #[derive(Debug, Clone, Default)]
 pub struct SettingsView {
+    /// A private wallet: no paper backup, which holds printed notes only.
+    pub private: bool,
     pub rows: Vec<(String, String)>,
     pub note: Option<String>,
     /// Asset code needing a trustline before this client can be paid out.
@@ -1448,6 +1505,14 @@ pub struct SetupView {
 pub enum SetupState {
     /// Create or restore.
     Start,
+    /// Standard or private: what kind of notes the wallet holds, for life.
+    ///
+    /// Asked before custody, since either kind can be held in software or
+    /// on a card. Shown only by a build that offers private contracts.
+    Mode {
+        /// Asked as part of a restore: which kind the wallet was.
+        restoring: bool,
+    },
     /// Where the key lives: this computer, or a card.
     ///
     /// Asked once, at creation, because it cannot be changed later without
@@ -1862,6 +1927,10 @@ impl Ui {
             Screen::Setup(v) => setup_page(&mut tree, &mut skins, v),
             Screen::Account(v) => account_page(&mut tree, &mut skins, v),
             Screen::Deposit(v) => deposit_page(&mut tree, &mut skins, v),
+            Screen::PrivateDeposit(v) => private_pages::deposit_page(&mut tree, &mut skins, v),
+            Screen::PrivateReceive(v) => private_pages::receive_page(&mut tree, &mut skins, v),
+            Screen::PrivatePay(v) => private_pages::pay_page(&mut tree, &mut skins, v),
+            Screen::PrivateRedeem(v) => private_pages::redeem_page(&mut tree, &mut skins, v),
             Screen::Pay(v) => pay_page(&mut tree, &mut skins, v),
             Screen::Redeem(v) => redeem_page(&mut tree, &mut skins, v),
             Screen::Paper(v) => paper_page(&mut tree, &mut skins, v),
@@ -2455,13 +2524,36 @@ fn field_row_coloured(
     value_style: &str,
     max_chars: usize,
 ) -> NodeId {
+    wrapped_row(tree, skins, "field-row", label, value, value_style, max_chars)
+}
+
+/// The notice on a private screen: what private does not hide yet.
+///
+/// Its own drawing, `notice.svg`, laid out as a field row is (a key, then
+/// the value wrapped), so the band is plainly a warning and not one more
+/// row of facts. Never behind a button: it is true while it is shown.
+fn notice_band(tree: &mut TaffyTree<()>, skins: &mut HashMap<NodeId, Skin>, text: &str) -> NodeId {
+    wrapped_row(tree, skins, "notice", "not hidden yet", text, "value", ROW_CHARS)
+}
+
+/// A key above a value wrapped to `max_chars`, in `skin_name`'s drawing,
+/// which shows a `key` and two value lines (`value`, `value-next`).
+fn wrapped_row(
+    tree: &mut TaffyTree<()>,
+    skins: &mut HashMap<NodeId, Skin>,
+    skin_name: &'static str,
+    label: &str,
+    value: &str,
+    value_style: &str,
+    max_chars: usize,
+) -> NodeId {
     let lines = wrap(value, max_chars);
     // The skin shows a key and two value lines. The gap between the two
     // samples is the line step, and everything above them is the key's
     // band, so the row grows by a step per line and the key stays put.
     let (step, top) = match (
-        text_spec("field-row", "value"),
-        text_spec("field-row", "value-next"),
+        text_spec(skin_name, "value"),
+        text_spec(skin_name, "value-next"),
     ) {
         (Some((first, _, h)), Some((next, _, _))) => (next.y - first.y, h - 2.0 * (next.y - first.y)),
         _ => (18.0, 28.0),
@@ -2471,14 +2563,14 @@ fn field_row_coloured(
         l.vfrac = y_px / height;
         l
     };
-    let key = styled("field-row", "key", label);
-    let key_top = text_spec("field-row", "key").map(|(t, _, _)| t.y - t.size * 0.34).unwrap_or(14.0);
-    let mut skin = Skin::new("field-row").label(at(key, key_top));
-    let first_top = text_spec("field-row", "value")
+    let key = styled(skin_name, "key", label);
+    let key_top = text_spec(skin_name, "key").map(|(t, _, _)| t.y - t.size * 0.34).unwrap_or(14.0);
+    let mut skin = Skin::new(skin_name).label(at(key, key_top));
+    let first_top = text_spec(skin_name, "value")
         .map(|(t, _, _)| t.y - t.size * 0.34)
         .unwrap_or(30.0);
     for (i, line) in lines.iter().enumerate() {
-        let l = styled("field-row", value_style, line);
+        let l = styled(skin_name, value_style, line);
         skin = skin.label(at(l, first_top + step * i as f32));
     }
     leaf(
@@ -2694,6 +2786,15 @@ fn wallet_page(
     let switch = view.token.as_ref().filter(|t| t.switchable && !view.locked);
     let button_row = if view.locked {
         Some(buttons_row(tree, skins, &[("Unlock", Action::Unlock, true)]))
+    } else if view.private {
+        // A private note has no verbs of its own: paying answers a
+        // request, and redeeming takes an amount and picks the notes. So
+        // the two verbs are the page's.
+        Some(buttons_row(
+            tree,
+            skins,
+            &[("Pay a request", Action::PayRequest, true), ("Redeem", Action::RedeemAmount, false)],
+        ))
     } else {
         switch.map(|t| {
             let label = format!("Token: {}", t.code);
@@ -2786,6 +2887,9 @@ fn wallet_page(
         // is first.
         rows.push(warn_row(tree, skins, "at risk", backup));
     }
+    if let Some(said) = &view.said {
+        rows.push(field_row(tree, skins, "", said));
+    }
     if let Some(stalled) = &view.stalled {
         // Money, so it is on the billfold and not on a card nobody opens.
         rows.push(field_row(tree, skins, "stuck", stalled));
@@ -2802,10 +2906,15 @@ fn wallet_page(
         Some(tab) => {
             for (i, n) in tab.notes.iter().enumerate() {
                 let open = view.expanded == Some(i);
-                let mode = if n.spend_mode { "spend" } else { "bearer" };
                 // Inside a tab every note shares a denomination, so the card
-                // distinguishes them by what actually differs.
-                let right = format!("{mode} \u{b7} {}", n.state.label());
+                // distinguishes them by what actually differs. A private
+                // note has one kind, so only its state is said.
+                let right = if view.private {
+                    n.state.label()
+                } else {
+                    let mode = if n.spend_mode { "spend" } else { "bearer" };
+                    format!("{mode} \u{b7} {}", n.state.label())
+                };
 
                 // The card and its opened detail go in a container, and the
                 // container is the thing that expands. As flat siblings in
@@ -2824,7 +2933,7 @@ fn wallet_page(
                         flex_shrink: 0.0,
                         ..Default::default()
                     },
-                    Skin::new("note-card")
+                    Skin::new(if view.private { "note-card-private" } else { "note-card" })
                         .base_state(if open { "focus" } else { "default" })
                         .kind(Kind::Button(Action::ExpandNote(i)))
                         .text(
@@ -2835,7 +2944,13 @@ fn wallet_page(
                         .text("status", &right),
                 );
                 let mut kids = vec![card];
-                if open {
+                if open && view.private {
+                    // No backup row: a private note comes from the seed, so
+                    // the recovery phrase is its backup. No copies out
+                    // there: hand-off is not in this interface.
+                    kids.push(field_row(tree, skins, "redeems for", &n.redeems_for));
+                    kids.push(field_row(tree, skins, "note", &n.id));
+                } else if open {
                     kids.push(field_row(tree, skins, "redeems for", &n.redeems_for));
                     if let Some(claimed) = &n.claimed {
                         // Both figures, because the holder is owed the
@@ -2885,7 +3000,7 @@ fn wallet_page(
                 // level is *actions*. A separate Pay place would leave the
                 // expanded card showing facts and no verbs, and someone
                 // looking for Export would find only Redeem.
-                if open && n.state.is_actionable() {
+                if open && n.state.is_actionable() && !view.private {
                     // "Export", not "Pay", for a bearer note: there is
                     // nothing to sign and nothing moves on-chain. Calling it
                     // Pay would promise a transfer the client cannot make.
@@ -2944,6 +3059,11 @@ fn wallet_page(
         Some(row) => vec![balance, row, tab_bar, panel],
         None => vec![balance, tab_bar, panel],
     };
+    if let Some(notice) = &view.notice {
+        // Above the balance: it qualifies everything below it.
+        let band = notice_band(tree, skins, notice);
+        out.insert(0, band);
+    }
 
     // The slow wait on this client is here, not on the unlock that precedes
     // it: Argon2id is ~23ms in release, while reconciling against the ledger
@@ -2952,8 +3072,10 @@ fn wallet_page(
     // being checked - a stale figure presented as settled is a false
     // statement about money.
     if view.loading {
+        // Under the balance, wherever the balance is.
         let bar = working_bar(tree, skins);
-        out.insert(1, bar);
+        let below_balance = if view.notice.is_some() { 2 } else { 1 };
+        out.insert(below_balance, bar);
     }
     out
 }
@@ -3655,6 +3777,68 @@ fn setup_page(
                 &[
                     ("New wallet", Action::NewWallet, true),
                     ("Restore", Action::RestoreWallet, false),
+                ],
+            );
+            vec![head, buttons, panel]
+        }
+
+        SetupState::Mode { restoring } => {
+            let head = header(
+                tree,
+                skins,
+                if *restoring {
+                    "What kind of wallet was it?"
+                } else {
+                    "What kind of wallet?"
+                },
+                if *restoring {
+                    "the words restore either kind - choose the one it was, or its notes will not be found"
+                } else {
+                    "this is for the life of the wallet - another kind means another wallet"
+                },
+            );
+            let rows = vec![
+                field_row(
+                    tree,
+                    skins,
+                    "standard",
+                    "printed notes, held by the node network. Any amount, paper backups, and \
+                     the key can live on a card",
+                ),
+                field_row(
+                    tree,
+                    skins,
+                    "private",
+                    "notes of fixed amounts in a shared pool. Paying or redeeming one does not \
+                     show which deposit it came from. The key lives on this computer",
+                ),
+                // The private mode's honest limits, before the choice and
+                // not after: the same words stay on its screens until they
+                // stop being true.
+                field_row(
+                    tree,
+                    skins,
+                    "private, today",
+                    "payments and redemptions are sent from your own Stellar account, so the \
+                     ledger links them to you. With few users, timing can also link a deposit \
+                     to its redemption",
+                ),
+                field_row(
+                    tree,
+                    skins,
+                    "the two do not mix",
+                    "a private wallet cannot hold printed notes or pay a standard request, and \
+                     the reverse. Money moves between them through a Stellar account",
+                ),
+            ];
+            let panel = panel_of(tree, skins, &rows);
+            let buttons = buttons_row(
+                tree,
+                skins,
+                &[
+                    ("Standard", Action::UseStandard, true),
+                    ("Private", Action::UsePrivate, false),
+                    ("Back", Action::Back, false),
                 ],
             );
             vec![head, buttons, panel]
@@ -4903,13 +5087,17 @@ fn settings_page(
     // Paper sits beside the file, because it is the same decision with
     // a different medium — and the one a holder reaches for when they
     // want a backup that survives the machine rather than the disk.
-    actions.push(("Paper backup\u{2026}".into(), Action::PaperBackup, false));
+    if !view.private {
+        actions.push(("Paper backup\u{2026}".into(), Action::PaperBackup, false));
+    }
     actions.push(("Restore\u{2026}".into(), Action::RestoreBackup, false));
     // Restoring from paper is its own door, beside the file's. Sheets are
     // a restoration artifact: a holder arrives holding them, with nothing
     // to export and no reason to walk through an export to reach the
-    // scanner.
-    actions.push(("Restore from paper\u{2026}".into(), Action::ScanPaper, false));
+    // scanner. Not in a private wallet: paper holds printed notes only.
+    if !view.private {
+        actions.push(("Restore from paper\u{2026}".into(), Action::ScanPaper, false));
+    }
     actions.push(("RPC server\u{2026}".into(), Action::EditRpc, false));
 
     let spec: Vec<(&str, Action, bool)> = actions
@@ -6063,7 +6251,7 @@ mod tests {
     /// much is in the list, and the overflow must become scroll.
     #[test]
     fn a_long_list_does_not_eat_the_chrome() {
-        let long = SettingsView {
+        let long = SettingsView { private: false,
             rows: (0..40)
                 .map(|i| (format!("row {i}"), format!("value {i}")))
                 .collect(),
@@ -6277,6 +6465,153 @@ mod tests {
         }
     }
 
+    /// Standard or private: both answers and a way back, and the private
+    /// mode's limits said before the choice, whether making or restoring.
+    #[test]
+    fn the_mode_screen_offers_both_kinds_and_says_what_private_does_not_hide() {
+        for restoring in [false, true] {
+            let ui = Ui::build_screen(&Screen::Setup(SetupView { state: SetupState::Mode { restoring } }));
+            let acts = actions_on(&ui);
+            for a in [Action::UseStandard, Action::UsePrivate, Action::Back] {
+                assert!(acts.contains(&a), "restoring={restoring}: {a:?}");
+            }
+            let text = text_on(&ui);
+            assert!(text.contains("own Stellar account"), "restoring={restoring}: {text}");
+        }
+    }
+
+    /// The private deposit page: every state carries the notice, and the
+    /// form offers each value, the count and the deposit.
+    #[test]
+    fn the_private_deposit_page_offers_values_and_count_and_keeps_the_notice() {
+        let states = [
+            PrivateDepositState::Form { error: Some("unlock first".into()) },
+            PrivateDepositState::Working { landed: 1, total: 3, what: "depositing note 2 of 3".into() },
+            PrivateDepositState::Done { landed: 3, total: "$30.0000000".into() },
+            PrivateDepositState::Failed { landed: 1, message: "no answer".into() },
+        ];
+        for state in states {
+            let view = PrivateDepositView {
+                values: vec!["$10.0000000".into(), "$1.0000000".into()],
+                selected: 1,
+                count: 3,
+                total: "$3.0000000".into(),
+                from: Some("GABC".into()),
+                advice: Some(crate::private_wallet::FEE_NOTE_ADVICE.into()),
+                notice: crate::private_wallet::NOTICE.into(),
+                state: state.clone(),
+            };
+            let ui = Ui::build_screen(&Screen::PrivateDeposit(view));
+            let text = text_on(&ui);
+            assert!(text.contains("own Stellar account"), "{state:?}: {text}");
+            let acts = actions_on(&ui);
+            match state {
+                PrivateDepositState::Form { .. } => {
+                    for a in [
+                        Action::PickDenomination(0),
+                        Action::PickDenomination(1),
+                        Action::FewerNotes,
+                        Action::MoreNotes,
+                        Action::Deposit,
+                    ] {
+                        assert!(acts.contains(&a), "{a:?}");
+                    }
+                    assert!(text.contains("3 \u{d7} $1.0000000 = $3.0000000"), "{text}");
+                    assert!(text.contains("well ahead of need"), "the fee-note advice is shown: {text}");
+                    assert!(text.contains("unlock first"), "{text}");
+                }
+                PrivateDepositState::Failed { .. } => {
+                    assert!(text.contains("no answer") && text.contains("landed before it stopped"), "{text}");
+                    assert!(acts.contains(&Action::Continue));
+                }
+                PrivateDepositState::Done { .. } => assert!(text.contains("3 notes are in the billfold"), "{text}"),
+                PrivateDepositState::Working { .. } => assert!(text.contains("1 of 3 landed"), "{text}"),
+            }
+        }
+    }
+
+    /// The private Accept page: the form says how an amount splits, a
+    /// request offers copying and a new one, and both carry the notice.
+    #[test]
+    fn the_private_accept_page_splits_shows_and_counts() {
+        let form = PrivateReceiveState::Form { typed: "12".into(), split: Some("$10 + $1 + $1".into()), error: None };
+        let ready = PrivateReceiveState::Ready {
+            request: "kenter-private-request:2:C:00".into(),
+            total: "$12".into(),
+            split: "$10 + $1 + $1".into(),
+            notes: 3,
+            paid: 3,
+            status: "paid in full".into(),
+            copied: false,
+        };
+        for state in [form, ready] {
+            let ui = Ui::build_screen(&Screen::PrivateReceive(PrivateReceiveView {
+                notice: crate::private_wallet::NOTICE.into(),
+                state: state.clone(),
+            }));
+            let text = text_on(&ui);
+            let acts = actions_on(&ui);
+            assert!(text.contains("own Stellar account"), "{text}");
+            match state {
+                PrivateReceiveState::Form { .. } => {
+                    assert!(text.contains("$10 + $1 + $1"), "{text}");
+                    assert!(acts.contains(&Action::Confirm));
+                }
+                _ => {
+                    assert!(text.contains("Paid $12") && text.contains("3 of 3 paid"), "{text}");
+                    assert!(acts.contains(&Action::Copy) && acts.contains(&Action::NewReceive));
+                }
+            }
+        }
+    }
+
+    /// Pay and Redeem in a private wallet: each state keeps the notice, a
+    /// review that cannot pay offers no Pay, and the billfold carries both
+    /// verbs.
+    #[test]
+    fn private_pay_and_redeem_pages_offer_only_what_can_be_done() {
+        let notice = || crate::private_wallet::NOTICE.to_string();
+        let review = |can_pay| PrivatePayState::Review {
+            asks: "$12 as $10 + $1 + $1".into(),
+            lines: vec![("not enough notes".into(), "deposit notes of that value".into())],
+            can_pay,
+        };
+        for (state, pays) in [(review(true), true), (review(false), false)] {
+            let ui = Ui::build_screen(&Screen::PrivatePay(PrivatePayView { notice: notice(), state }));
+            assert_eq!(actions_on(&ui).contains(&Action::Confirm), pays);
+            assert!(text_on(&ui).contains("own Stellar account"));
+        }
+        let entry = PrivatePayState::Entry { shown: "kenter-private-request:2:".into(), error: None };
+        let ui = Ui::build_screen(&Screen::PrivatePay(PrivatePayView { notice: notice(), state: entry }));
+        assert!(actions_on(&ui).contains(&Action::Paste));
+
+        let dest = PrivateRedeemState::Destination { amount: "$12 ($10 + $1 + $1)".into(), typed: String::new(), error: None };
+        let ui = Ui::build_screen(&Screen::PrivateRedeem(PrivateRedeemView { notice: notice(), state: dest }));
+        let acts = actions_on(&ui);
+        for a in [Action::Confirm, Action::UseOwnAccount, Action::Paste, Action::Back] {
+            assert!(acts.contains(&a), "{a:?}");
+        }
+        assert!(text_on(&ui).contains("Redeem $12"));
+        let to = "GD7MDB7WXQ2ZVAPKBNJGZ4LKUQ2AT3CMVTX3HFOYZ5HXMMR6ZB2YCLHR".to_string();
+        let review = PrivateRedeemState::Review {
+            amount: "$12".into(),
+            to,
+            fee: Some("takes $0.10 of each note".into()),
+            card: Some(crate::private_wallet::card_line(3)),
+        };
+        let ui = Ui::build_screen(&Screen::PrivateRedeem(PrivateRedeemView { notice: notice(), state: review }));
+        let text = text_on(&ui);
+        assert!(text.contains("starts GD7M, ends CLHR") && text.contains("cannot be undone"), "{text}");
+        assert!(text.contains("$0.10 of each note"), "the relayer's cut is shown before sending: {text}");
+        assert!(text.contains("keep the card in the reader") && text.contains("signs 3 times"), "{text}");
+        assert!(actions_on(&ui).contains(&Action::Confirm) && actions_on(&ui).contains(&Action::Back));
+
+        let ui = Ui::build_screen(&Screen::Wallet(crate::private_wallet::sample()));
+        let acts = actions_on(&ui);
+        assert!(acts.contains(&Action::PayRequest) && acts.contains(&Action::RedeemAmount));
+        assert!(!acts.iter().any(|a| matches!(a, Action::PayNote(_) | Action::RedeemNote(_))), "no verbs on a private card");
+    }
+
     /// The custody screen asks one question in two situations, and the
     /// restoring one must still offer both answers.
     #[test]
@@ -6477,9 +6812,26 @@ mod tests {
     /// artifact: reaching the scanner must not require first exporting
     /// something, because a holder who needs their sheets is the one with
     /// nothing left to export.
+    /// Paper holds printed notes only, so a private wallet's settings
+    /// offer neither making nor restoring it; the file backup stays.
+    #[test]
+    fn a_private_wallets_settings_offer_no_paper() {
+        let ui = Ui::build_screen(&Screen::Settings(SettingsView {
+            private: true,
+            rows: vec![("kind".into(), "private".into())],
+            note: None,
+            trustline_needed: None,
+            backup: Some(("your recovery phrase restores every note".into(), false)),
+            rpc_edit: None,
+        }));
+        let acts = actions_on(&ui);
+        assert!(!acts.contains(&Action::PaperBackup) && !acts.contains(&Action::ScanPaper));
+        assert!(acts.contains(&Action::SaveBackup) && acts.contains(&Action::RestoreBackup));
+    }
+
     #[test]
     fn settings_offers_restoring_from_paper_without_exporting_first() {
-        let ui = Ui::build_screen(&Screen::Settings(SettingsView {
+        let ui = Ui::build_screen(&Screen::Settings(SettingsView { private: false,
             rows: vec![("backup".into(), "none".into())],
             note: None,
             trustline_needed: None,
@@ -6633,7 +6985,7 @@ mod tests {
     /// would move rows under a clip that never moves.
     #[test]
     fn a_short_list_does_not_scroll() {
-        let short = SettingsView {
+        let short = SettingsView { private: false,
             rows: vec![("one".into(), "1".into())],
             note: None,
             trustline_needed: None,
@@ -6766,6 +7118,13 @@ mod tests {
         // Chosen at runtime, so not a literal at the call site.
         for extra in [
             ("note-card", "amount-dim"),
+            ("note-card-private", "amount"),
+            ("note-card-private", "amount-dim"),
+            ("note-card-private", "id"),
+            ("note-card-private", "status"),
+            ("notice", "key"),
+            ("notice", "value"),
+            ("notice", "value-next"),
             ("field-row", "value-warn"),
             ("field-row", "value-alarm"),
             ("button-primary", "label"),

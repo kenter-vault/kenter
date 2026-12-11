@@ -145,3 +145,46 @@ mod tests {
         crate::backup::check(&t).unwrap();
     }
 }
+
+/// A private note record in `contract`, for view tests: the keys are fixed
+/// sample values, `seed` makes the commitment differ, and nothing about it
+/// is on any chain.
+pub fn private_note(
+    seed: u8,
+    contract: &str,
+    denomination: i128,
+    state: crate::private_notes::NoteState,
+) -> crate::private_notes::PrivateNote {
+    use crate::private_notes::*;
+    use kenter_vault::notekey::{public_of, NoteScheme, NoteSecret};
+    let secret = |b: u8| {
+        let mut x = [b; 32];
+        x[0] = 0;
+        NoteSecret::from_bytes(x)
+    };
+    let public = public_of(&[3u8; 32]).expect("a valid sample key");
+    let own = crate::private::OwnNote { public, nk: secret(1), blind: secret(seed) };
+    PrivateNote {
+        target: Target {
+            network: "testnet".into(),
+            contract: contract.into(),
+            // The contract's own bytes when it is a real address, as a
+            // stored record must have; a placeholder for a view test's
+            // short name, which is never stored.
+            contract_bytes: Target::contract_bytes(contract).unwrap_or([4; 32]),
+            asset: "CASSET".into(),
+            denomination,
+        },
+        key: NoteKey::Derived { scheme: NoteScheme::Spend, n: seed as u32 },
+        public,
+        nk: secret(1),
+        blind: secret(seed),
+        commitment: own.commitment().expect("a sample commitment").to_bytes(),
+        position: None,
+        state,
+        origin: NoteOrigin::Deposit,
+        created_at: seed as i64,
+        paid_to: None,
+        handed_on: false,
+    }
+}

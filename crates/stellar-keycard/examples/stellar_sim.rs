@@ -18,7 +18,9 @@ const EXPECTED_G: &str = "GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJU
 const PATH: [u8; 12] = [
     0x80, 0x00, 0x00, 0x2C, 0x80, 0x00, 0x00, 0x94, 0x80, 0x00, 0x00, 0x00,
 ];
-const PIN: &str = "000000";
+// Not the first six digits of the PUK, which the fork takes as the duress
+// PIN when none is given and refuses if equal to the main PIN.
+const PIN: &str = "123456";
 const PUK: &str = "000000000000";
 
 const SELECT_AID: &[u8] = &[

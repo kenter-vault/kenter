@@ -1,0 +1,19 @@
+[package]
+name = "kenter-notes"
+description = "Command-line tool for private notes: hashes, tree paths, signatures, prover inputs"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "kenter-notes"
+path = "src/main.rs"
+
+[dependencies]
+kenter-private = { path = "../contract" }
+soroban-sdk = { workspace = true, features = ["testutils"] }
+k256 = { version = "0.13", features = ["ecdsa"] }
+sha2 = "0.10"
+hex = "0.4"
+getrandom = "0.2"

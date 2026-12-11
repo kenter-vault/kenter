@@ -28,6 +28,7 @@ use zeroize::Zeroizing;
 pub mod bip85;
 pub mod kdf;
 pub mod mnemonic;
+pub mod notekey;
 pub mod slip10;
 pub mod soft;
 

@@ -185,6 +185,10 @@ fn a_blank_card_refuses_the_commands_it_would_otherwise_swallow() {
         ("CHANGE PIN", card.change_pin(PIN, b"111111")),
         ("CHANGE PUK", card.change_puk(PIN, b"222222222222")),
         ("UNBLOCK PIN", card.unblock_pin(PUK, PIN)),
+        // Goes through the PIN check every signing and export call uses: on
+        // a blank card VERIFY and LOAD KEY both answer success and do nothing.
+        ("LOAD KEY", card.load_bip39_seed(&[7; 64], PIN)),
+        ("OWNER INDEX", card.owner_index(PIN).map(|_| ())),
     ] {
         let err = result.expect_err(&format!("{what} reported success on a blank card"));
         assert!(err.to_string().contains("not been set up"), "{what}: {err}");
@@ -212,4 +216,40 @@ fn attempts_remaining_are_reported_only_once_there_is_a_pin() {
         Some(3),
         "the applet's default PIN retries"
     );
+}
+
+/// Private-mode note keys on the card, against a software vault
+/// holding the same seed: the same spend account; signatures over the 32
+/// bytes as given, which verify under the account's child key; and no
+/// bearer key or note at all.
+#[test]
+#[ignore = "needs the applet's jcardsim SimServer on 127.0.0.1:21345"]
+fn the_card_signs_private_spends_with_the_software_vaults_keys() {
+    use kenter_vault::notekey::{verifies, NoteKeys, NoteScheme};
+    let mut card = fresh();
+    card.init(&InitParams::new(PIN, PUK, DuressPin::Chosen(DURESS))).expect("INIT");
+    let seed = [0x5a_u8; 64];
+    card.load_bip39_seed(&seed, PIN).expect("LOAD KEY");
+
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/card-note-keys");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut soft = kenter_vault::SoftVault::open(dir.join("vault.json")).unwrap();
+    soft.set_seed(&seed, b"pass").unwrap();
+
+    let account = card.spend_account(PIN).expect("spend account");
+    assert_eq!(account, soft.spend_account(b"pass").unwrap());
+    for n in [0u32, 3, 2_000_000] {
+        let message = [n as u8 ^ 0x33; 32];
+        let sig = card.sign_note(NoteScheme::Spend, n, &message, PIN).expect("sign");
+        assert!(verifies(&account.child(n).unwrap(), &message, &sig), "n = {n}");
+        assert_eq!(card.note_public(NoteScheme::Spend, n, PIN).unwrap(), account.child(n).unwrap());
+    }
+    assert!(!card.makes_bearer_notes());
+    assert!(card.note_public(NoteScheme::Bearer, 1, PIN).is_err());
+    assert!(card.sign_note(NoteScheme::Bearer, 1, &[1; 32], PIN).is_err());
+    assert!(card.export_note_key(1, PIN).is_err());
+    // A wrong PIN is refused before anything is signed.
+    assert!(card.sign_note(NoteScheme::Spend, 0, &[1; 32], b"000000").is_err());
+    let _ = std::fs::remove_dir_all(&dir);
 }

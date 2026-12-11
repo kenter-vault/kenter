@@ -1,0 +1,12 @@
+# The Noir and Barretenberg versions the circuit is built with, and the
+# SHA-256 of each release archive. toolchain.sh refuses an archive that does
+# not match. Plain KEY=value so bash can source it.
+#
+# These are the versions the Soroban verifier (NethermindEth/
+# rs-soroban-ultrahonk at 2d7e5f4) pins, with the hashes that project pins.
+# TESTNET ONLY: this toolchain predates a critical proof-forgery fix in Noir
+# and must not be used for anything holding value.
+NOIR_VERSION=1.0.0-beta.9
+NOIR_SHA256_LINUX_X64=4cf8114deb1f99bfeca415974a7e504ce2d773c483bc16e92f69af01ba94707d
+BB_VERSION=0.87.0
+BB_SHA256_LINUX_X64=829b714287085ff4562ba2c64f9c8128463650d833bdd1db5d5a33471dcd67cb

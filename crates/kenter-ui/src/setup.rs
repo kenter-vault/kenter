@@ -96,6 +96,44 @@ pub fn create(passphrase: &[u8], phrase: &str) -> Result<String, String> {
 /// notes as unopenable and its own backup as another wallet's
 /// (see `docs/architecture/custody.md`). It is taken from the backup file's
 /// header rather than asked, because the file knows and the holder does not.
+/// Writes the kind of wallet into its store, once, after [`create_as`].
+///
+/// The store is sealed under keys the vault derives, so this opens the
+/// vault just written with the same passphrase. Blocking: it runs its own
+/// runtime, so call it from a worker thread, never from async code.
+pub fn record_mode(passphrase: &[u8], mode: kenter_wallet::WalletMode, restoring: bool) -> Result<(), String> {
+    let vault_path = default_vault_path().ok_or("set KENTER_VAULT to choose where the vault lives")?;
+    let dir = crate::wallet::default_wallet_dir().ok_or("set KENTER_WALLET_DIR to choose where the wallet lives")?;
+    record_mode_at(&vault_path, &dir, passphrase, mode, restoring)
+}
+
+/// Same, at paths given rather than resolved from the environment.
+pub fn record_mode_at(
+    vault_path: &std::path::Path,
+    wallet_dir: &std::path::Path,
+    passphrase: &[u8],
+    mode: kenter_wallet::WalletMode,
+    restoring: bool,
+) -> Result<(), String> {
+    use kenter_wallet::private_notes::PrivateStore;
+    let mut vault = SoftVault::open(vault_path).map_err(|e| e.to_string())?;
+    let custody = vault.custody().cloned();
+    let (creds, _) = crate::vault::session_credentials(&mut vault, custody.as_ref(), passphrase)
+        .map_err(|e| e.to_string())?;
+    let mut store = kenter_wallet::FileStore::open(wallet_dir, creds).map_err(|e| e.to_string())?;
+    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        store.set_wallet_mode(mode).await?;
+        // A private wallet rebuilt from its phrase has used indices this
+        // store has never seen: no new note until the seed is scanned.
+        if restoring && mode == kenter_wallet::WalletMode::Private {
+            store.set_seed_scan_due(true).await?;
+        }
+        Ok::<(), kenter_wallet::WalletError>(())
+    })
+    .map_err(|e| e.to_string())
+}
+
 pub fn create_as(
     passphrase: &[u8],
     phrase: &str,

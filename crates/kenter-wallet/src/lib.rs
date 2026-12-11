@@ -61,6 +61,13 @@ pub mod owner;
 /// A backup on paper: the same file, as QR symbols.
 pub mod paper;
 pub mod ports;
+pub mod private;
+#[cfg(feature = "fs")]
+pub mod private_files;
+#[cfg(feature = "fs")]
+pub mod process_prover;
+pub mod private_notes;
+pub mod private_tree;
 pub mod sealed;
 pub mod store;
 /// Real notes for tests and demos. See the module docs for what they are
@@ -78,7 +85,7 @@ pub use error::{Gate, Result, WalletError};
 pub use merge::merge_readings;
 pub use models::{
     fmt_amount, fmt_stroops, ExportKind, ExportLog, DEFAULT_SYMBOL, Balance, HeldToken, OnChainToken, PendingReceive, ReconciledToken, SyncReport,
-    KnownOwner, TokenStatus, FIRST_FRESH_INDEX, STATIC_RECEIVE_INDEX, note_id, short_note_id,
+    KnownOwner, TokenStatus, WalletMode, FIRST_FRESH_INDEX, STATIC_RECEIVE_INDEX, note_id, short_note_id,
 };
 pub use ports::{ChainRead, Store, StoreGuard};
 pub use sealed::{is_sealed, record_name, seal, unseal};

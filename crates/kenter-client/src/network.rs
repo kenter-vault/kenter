@@ -60,6 +60,24 @@ pub struct TokenEntry {
     pub min_note: u64,
 }
 
+/// A private-mode contract a build offers: one asset at one denomination.
+///
+/// The wallet reads the asset and the denomination from the contract itself
+/// when it syncs, and refuses a contract whose answers differ from its
+/// entry here, so a wrong id cannot show the wrong value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrivateEntry {
+    /// The asset's code, as shown.
+    pub code: &'static str,
+    /// The asset's Stellar Asset Contract.
+    pub asset: &'static str,
+    pub decimals: u32,
+    /// What one note is worth, in the asset's smallest unit.
+    pub denomination: u64,
+    /// The private contract.
+    pub contract: &'static str,
+}
+
 /// A network as compiled into a build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Profile {
@@ -82,6 +100,14 @@ pub struct Profile {
     /// name a host of their own and learn every depositor's IP. Built in,
     /// like the contracts.
     pub relays: &'static [&'static str],
+    /// The private-mode contracts, by asset and denomination, smallest
+    /// first within an asset. Empty means the build offers no private mode.
+    pub private: &'static [PrivateEntry],
+    /// Small private contracts whose notes only ever pay a relayer: a
+    /// fee note is redeemed whole to the relayer that submits a payment.
+    /// Kept apart from `private` so no payment, split or deposit offer
+    /// ever uses one. At most one per asset.
+    pub private_fees: &'static [PrivateEntry],
 }
 
 pub const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
@@ -108,6 +134,45 @@ pub const MAINNET_TOKENS: &[TokenEntry] = &[TokenEntry {
 /// the one mint from `KENTER_TESTNET_MINT` (or `KENTER_MINT` at run time).
 pub const TESTNET_TOKENS: &[TokenEntry] = &[];
 
+/// Testnet's private contracts. Listed in the build, unlike its mints: a
+/// private wallet holds notes in these and nowhere else, so they are fixed
+/// for as long as the deployment lives.
+///
+/// $10 and $1 in test USDC (issuer `GBBD47IF…LFLA5`), depth 32, both beside
+/// one verifier.
+pub const TESTNET_PRIVATE: &[PrivateEntry] = &[
+    PrivateEntry {
+        code: "USDC",
+        asset: TESTNET_USDC_SAC,
+        decimals: 7,
+        denomination: 100_000_000,
+        contract: "CCVARZR3INTYBVT6ODDK7M42GP4YWLNKJRT7TLECNVM2NR7B7OM6PBMC",
+    },
+    PrivateEntry {
+        code: "USDC",
+        asset: TESTNET_USDC_SAC,
+        decimals: 7,
+        denomination: 10_000_000,
+        contract: "CDWPZVJIXMBIZNF53XUEOF37WNLBJZD7B2DU5UCYQ5EHMCUUT44ECEX7",
+    },
+];
+
+/// The testnet fee pool: $0.10 notes that pay a relayer.
+pub const TESTNET_PRIVATE_FEES: &[PrivateEntry] = &[PrivateEntry {
+    code: "USDC",
+    asset: TESTNET_USDC_SAC,
+    decimals: 7,
+    denomination: 1_000_000,
+    contract: "CBWF6ZG2MPJZ2CMAS6YUZXO3YBO7MM2J3B3Z6W2R7Y3QZTBUZSON5L7J",
+}];
+
+/// Test USDC's Stellar Asset Contract on testnet.
+const TESTNET_USDC_SAC: &str = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
+
+/// Mainnet has no private contracts until an audited verifier exists.
+pub const MAINNET_PRIVATE: &[PrivateEntry] = &[];
+pub const MAINNET_PRIVATE_FEES: &[PrivateEntry] = &[];
+
 /// A build's default mint: the build environment's, else the list's first.
 const fn default_mint(env: Option<&'static str>, tokens: &'static [TokenEntry]) -> Option<&'static str> {
     match env {
@@ -129,6 +194,8 @@ pub const TESTNET: Profile = Profile {
     roster: option_env!("KENTER_TESTNET_ROSTER"),
     contracts_overridable: true,
     relays: TESTNET_RELAYS,
+    private: TESTNET_PRIVATE,
+    private_fees: TESTNET_PRIVATE_FEES,
 };
 
 /// Mainnet.
@@ -147,6 +214,8 @@ pub const MAINNET: Profile = Profile {
     contracts_overridable: false,
     // Empty means a mainnet wallet reaches no node, which fails closed.
     relays: MAINNET_RELAYS,
+    private: MAINNET_PRIVATE,
+    private_fees: MAINNET_PRIVATE_FEES,
 };
 
 /// The network this binary was built for.
@@ -414,6 +483,40 @@ mod tests {
     async fn live_a_testnet_endpoint_is_refused_for_mainnet() {
         let e = check_endpoint(&MAINNET, TESTNET.rpc).await.unwrap_err();
         assert!(e.contains("not mainnet"), "{e}");
+    }
+
+    /// The private lists are hand-kept too: real addresses, a value per
+    /// note, and no contract or value listed twice for one asset.
+    #[test]
+    fn the_private_lists_are_well_formed() {
+        for list in [MAINNET_PRIVATE, TESTNET_PRIVATE, MAINNET_PRIVATE_FEES, TESTNET_PRIVATE_FEES] {
+            for (i, e) in list.iter().enumerate() {
+                for id in [e.asset, e.contract] {
+                    assert!(stellar_strkey::Contract::from_string(id).is_ok(), "{}: {id}", e.code);
+                }
+                assert!(e.denomination > 0 && e.decimals <= 18, "{}: {}", e.code, e.contract);
+                for other in &list[i + 1..] {
+                    assert_ne!(e.contract, other.contract);
+                    assert!(
+                        e.asset != other.asset || e.denomination != other.denomination,
+                        "two contracts for {} of {}",
+                        e.denomination,
+                        e.code
+                    );
+                }
+            }
+        }
+        // A fee pool is never also a payment pool, and each asset with a
+        // fee pool has one, smaller than any of its payment notes.
+        for (payments, fees) in [(MAINNET_PRIVATE, MAINNET_PRIVATE_FEES), (TESTNET_PRIVATE, TESTNET_PRIVATE_FEES)] {
+            for (i, f) in fees.iter().enumerate() {
+                assert!(fees[i + 1..].iter().all(|o| o.asset != f.asset), "two fee pools for {}", f.code);
+                for p in payments.iter().filter(|p| p.asset == f.asset) {
+                    assert_ne!(p.contract, f.contract);
+                    assert!(f.denomination < p.denomination, "{} fee note is not the smallest", f.code);
+                }
+            }
+        }
     }
 
     /// The list is hand-kept, so its shape is checked here: well-formed

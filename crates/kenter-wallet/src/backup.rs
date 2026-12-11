@@ -53,7 +53,12 @@ use crate::ports::Store;
 
 const BACKUP_KIND: &str = "kenter-wallet-backup";
 /// Written by this build. `inspect` also reads v1 — see [`BackupFile::origin`].
-const BACKUP_VERSION: u8 = 2;
+const BACKUP_VERSION: u8 = 3;
+/// The first version that may carry private-mode notes. An older build
+/// refuses a newer file whole, which is the point of raising the version:
+/// a build that did not know of private notes would restore the rest and
+/// drop them without a word.
+const PRIVATE_SINCE: u8 = 3;
 /// Domain tag for [`content_digest`], so the value cannot be confused with any
 /// other hash in the system.
 const DIGEST_DOMAIN: &[u8] = b"kenter_v1:backup:contents";
@@ -200,6 +205,65 @@ pub struct BackupContents {
     /// The wallet's owner-index counter at export time.
     pub next_owner_index: Option<u32>,
     pub created_at: i64,
+    /// Private-mode notes and the note counter.
+    /// Empty in a file from a wallet that never used private mode.
+    pub private: PrivateBackup,
+}
+
+/// The private-mode part of a backup.
+///
+/// A note's record carries its scheme and index, and the counter is here
+/// too, so a wallet restored from a backup never makes a note at an index
+/// it used before. A note the wallet asked to be paid and that is not paid
+/// yet is among the notes, as pending.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PrivateBackup {
+    pub notes: Vec<crate::private_notes::PrivateNote>,
+    /// The note counter at export time.
+    pub next_note_index: Option<u32>,
+    /// The wallet's mode, if one was recorded. Carried here, beside the
+    /// notes it decides, also for a standard wallet.
+    pub wallet_mode: Option<crate::models::WalletMode>,
+}
+
+impl PrivateBackup {
+    pub fn is_empty(&self) -> bool {
+        self.notes.is_empty() && self.next_note_index.unwrap_or(0) == 0 && self.wallet_mode.is_none()
+    }
+
+    /// Everything private the store holds now, to seal or to ask coverage
+    /// about.
+    pub async fn of<S: crate::private_notes::PrivateStore>(store: &mut S) -> Result<Self> {
+        Ok(PrivateBackup {
+            notes: store.notes().await?,
+            next_note_index: Some(store.advance_note_index(0).await?),
+            wallet_mode: store.wallet_mode().await?,
+        })
+    }
+
+    /// The ids a backup must hold for this wallet to be covered: every
+    /// note that is still the wallet's to lose. That includes a note asked
+    /// for and not yet paid, and one that came by hand-off, which the seed
+    /// alone cannot bring back.
+    ///
+    /// A note that is spent or was handed on is left out, as a redeemed
+    /// token is: nothing is lost with it. The prefix keeps these apart
+    /// from token ids, which are Stellar addresses.
+    pub fn ids(&self) -> Vec<String> {
+        use crate::private_notes::NoteState;
+        self.notes
+            .iter()
+            .filter(|n| matches!(n.state, NoteState::Pending | NoteState::Held | NoteState::Unsettled))
+            .map(|n| format!("private:{}/{}/{}", n.target.network, n.target.contract, n.id()))
+            .collect()
+    }
+}
+
+/// [`content_digest`] for a wallet that also holds private notes. With none
+/// it is the same value, so files and records made before stay comparable.
+pub fn content_digest_all(tokens: &[HeldToken], private: &PrivateBackup) -> String {
+    let ids = private.ids();
+    digest_of_ids(tokens.iter().map(|t| t.id.as_str()).chain(ids.iter().map(String::as_str)))
 }
 
 /// On-disk shape of a token inside the payload. Byte fields are hex for the
@@ -242,6 +306,27 @@ struct Payload {
     pending: Vec<PendingReceive>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     next_owner_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private: Option<PrivatePayload>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PrivatePayload {
+    /// Each note in its stored form (`PrivateNote::to_json`), as text.
+    notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_note_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<crate::models::WalletMode>,
+}
+
+impl Drop for PrivatePayload {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for n in &mut self.notes {
+            n.zeroize();
+        }
+    }
 }
 
 fn bad(what: &str) -> WalletError {
@@ -319,6 +404,20 @@ pub fn encode(
     next_owner_index: Option<u32>,
     now: i64,
 ) -> Result<Vec<u8>> {
+    encode_with_private(key, seed, tokens, pending, next_owner_index, &PrivateBackup::default(), now)
+}
+
+/// [`encode`], with the wallet's private-mode notes sealed in beside the
+/// tokens.
+pub fn encode_with_private(
+    key: &[u8; 32],
+    seed: &SeedSource,
+    tokens: &[HeldToken],
+    pending: &[PendingReceive],
+    next_owner_index: Option<u32>,
+    private: &PrivateBackup,
+    now: i64,
+) -> Result<Vec<u8>> {
     if (seed.origin == SeedOrigin::Bip85Child) != seed.bip85.is_some() {
         return Err(WalletError::Backup(
             "a BIP85-child backup must carry its derivation, and only it may"
@@ -329,9 +428,24 @@ pub fn encode(
         tokens: tokens.iter().map(BackupToken::from_held).collect(),
         pending: pending.to_vec(),
         next_owner_index,
+        private: if private.is_empty() {
+            None
+        } else {
+            let mut notes = Vec::with_capacity(private.notes.len());
+            for note in &private.notes {
+                let json = note.to_json()?;
+                notes.push(String::from_utf8(json.to_vec()).map_err(|_| bad("private note"))?);
+            }
+            Some(PrivatePayload {
+                notes,
+                next_note_index: private.next_note_index,
+                mode: private.wallet_mode,
+            })
+        },
     };
-    let plain = serde_json::to_vec(&payload)
-        .map_err(|e| WalletError::Backup(format!("encoding payload: {e}")))?;
+    let plain = zeroize::Zeroizing::new(
+        serde_json::to_vec(&payload).map_err(|e| WalletError::Backup(format!("encoding payload: {e}")))?,
+    );
 
     let cipher = XSalsa20Poly1305::new(Key::from_slice(key));
     let nonce_bytes: [u8; NONCE_LEN] = rand::random();
@@ -347,7 +461,7 @@ pub fn encode(
         token_count: tokens.len(),
         seed_origin: Some(seed.origin),
         bip85: seed.bip85.clone(),
-        content_digest: Some(content_digest(tokens)),
+        content_digest: Some(content_digest_all(tokens, private)),
         nonce: hex::encode(nonce_bytes),
         ciphertext: hex::encode(&ciphertext),
     };
@@ -408,7 +522,7 @@ pub fn inspect(bytes: &[u8]) -> Result<BackupFile> {
     }
     if file.version == 0 || file.version > BACKUP_VERSION {
         return Err(WalletError::Backup(format!(
-            "backup version {} is not supported (this build reads 1 and {BACKUP_VERSION})",
+            "backup version {} is not supported (this build reads 1 to {BACKUP_VERSION})",
             file.version
         )));
     }
@@ -484,11 +598,34 @@ pub fn decode(key: &[u8; 32], fingerprint: &str, bytes: &[u8]) -> Result<BackupC
         .map(BackupToken::into_held)
         .collect::<Result<Vec<_>>>()?;
 
+    let private = match &payload.private {
+        None => PrivateBackup::default(),
+        Some(_) if file.version < PRIVATE_SINCE => {
+            return Err(WalletError::Backup(format!(
+                "this file says version {} but carries private-mode notes",
+                file.version
+            )));
+        }
+        Some(p) => PrivateBackup {
+            // Each record is checked against itself as it is read: its
+            // commitment must be the one its secrets give.
+            notes: p
+                .notes
+                .iter()
+                .map(|n| crate::private_notes::PrivateNote::from_json(n.as_bytes()))
+                .collect::<Result<Vec<_>>>()
+                .map_err(|e| WalletError::Backup(format!("corrupt backup: {e}")))?,
+            next_note_index: p.next_note_index,
+            wallet_mode: p.mode,
+        },
+    };
+
     Ok(BackupContents {
         tokens,
-        pending: payload.pending,
+        pending: payload.pending.clone(),
         next_owner_index: payload.next_owner_index,
         created_at: file.created_at,
+        private,
     })
 }
 
@@ -519,6 +656,107 @@ pub async fn export<S: Store>(
     let pending = store.pending().await?;
     let next_owner_index = store.advance_owner_index(0).await?;
     encode(key, seed, &tokens, &pending, Some(next_owner_index), now)
+}
+
+/// [`export`], for a wallet that also holds private-mode notes: they and
+/// the note counter are sealed in too.
+pub async fn export_all<S>(store: &mut S, key: &[u8; 32], seed: &SeedSource, now: i64) -> Result<Vec<u8>>
+where
+    S: Store + crate::private_notes::PrivateStore,
+{
+    let tokens = store.all().await?;
+    let pending = store.pending().await?;
+    let next_owner_index = store.advance_owner_index(0).await?;
+    let private = PrivateBackup::of(store).await?;
+    encode_with_private(key, seed, &tokens, &pending, Some(next_owner_index), &private, now)
+}
+
+/// What [`restore_private`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PrivateRestoreReport {
+    pub notes_added: usize,
+    /// Notes the wallet already had. Its own record is kept: it is at least
+    /// as new as the file's.
+    pub notes_kept: usize,
+    /// Where the note counter stands afterwards.
+    pub next_note_index: u32,
+}
+
+/// Decides which kind of wallet a backup file restores, and sets it,
+/// before [`restore`] or [`restore_private`] writes anything.
+///
+/// The kind is the one the file records, or else the one its contents are.
+/// A file holding both kinds, or contents that contradict its recorded
+/// kind, is refused whole: restoring the half that fits would leave a
+/// wallet that is missing notes and does not say so.
+pub async fn settle_mode<S>(store: &mut S, contents: &BackupContents) -> Result<()>
+where
+    S: Store + crate::private_notes::PrivateStore,
+{
+    use crate::models::WalletMode;
+    let standard = !contents.tokens.is_empty() || !contents.pending.is_empty();
+    let private = !contents.private.notes.is_empty();
+    let refuse = |why: &str| Err(WalletError::Store(format!("this backup cannot be restored: {why}")));
+    if standard && private {
+        return refuse("it holds both standard and private notes, and a wallet is one kind or the other");
+    }
+    let kind = contents.private.wallet_mode.or(if private {
+        Some(WalletMode::Private)
+    } else if standard {
+        Some(WalletMode::Standard)
+    } else {
+        None
+    });
+    match kind {
+        Some(WalletMode::Private) if standard => return refuse("it is from a private wallet but holds standard notes"),
+        Some(WalletMode::Standard) if private => return refuse("it is from a standard wallet but holds private notes"),
+        Some(mode) => store.set_wallet_mode(mode).await?,
+        None => {}
+    }
+    // A private wallet restored from a file knows only the notes the file
+    // knew; any made after it are found from the seed. Until that scan has
+    // finished, no new note is made.
+    if store.wallet_mode().await? == Some(WalletMode::Private) {
+        store.set_seed_scan_due(true).await?;
+    }
+    Ok(())
+}
+
+/// Puts a backup's private-mode notes back.
+///
+/// A note the wallet already has is left as it is. The counter ends at
+/// least where the file recorded it and above every index any note in the
+/// file stands on, and never moves back, so no index used before the
+/// backup is used again. Each note's state is whatever the file recorded;
+/// `private_notes::refresh` corrects it from the chain.
+pub async fn restore_private<S>(store: &mut S, private: &PrivateBackup) -> Result<PrivateRestoreReport>
+where
+    S: crate::private_notes::PrivateStore,
+{
+    use crate::private_notes::NoteKey;
+    let mut report = PrivateRestoreReport::default();
+    // The mode first, so the notes after it are admitted, or refused by a
+    // wallet already of the other kind.
+    if let Some(mode) = private.wallet_mode {
+        store.set_wallet_mode(mode).await?;
+    }
+    let have = store.notes().await?;
+    for note in &private.notes {
+        if have.iter().any(|h| h.commitment == note.commitment && h.target == note.target) {
+            report.notes_kept += 1;
+        } else {
+            store.put_note(note).await?;
+            report.notes_added += 1;
+        }
+    }
+    let mut want = private.next_note_index.unwrap_or(0);
+    for note in &private.notes {
+        if let NoteKey::Derived { n, .. } = note.key {
+            want = want.max(n.saturating_add(1));
+        }
+    }
+    report.next_note_index = store.advance_note_index(want).await?;
+    Ok(report)
 }
 
 /// What a [`restore`] did.
@@ -758,6 +996,19 @@ impl Coverage {
 /// not: that state is reconstructible from the ledger, whereas the bytes are
 /// not reconstructible from anything.
 pub fn coverage(file: Option<&[u8]>, fingerprint: &str, tokens: &[HeldToken]) -> Coverage {
+    coverage_all(file, fingerprint, tokens, &PrivateBackup::default())
+}
+
+/// [`coverage`], counting private notes and waiting owner values too. A
+/// wallet that holds any must ask this one: the token-only question answers
+/// "covered" while a private note is in no backup.
+pub fn coverage_all(
+    file: Option<&[u8]>,
+    fingerprint: &str,
+    tokens: &[HeldToken],
+    private: &PrivateBackup,
+) -> Coverage {
+    let held = tokens.len() + private.ids().len();
     let Some(bytes) = file else {
         return Coverage::Missing;
     };
@@ -775,16 +1026,16 @@ pub fn coverage(file: Option<&[u8]>, fingerprint: &str, tokens: &[HeldToken]) ->
             created_at: header.created_at,
         };
     };
-    if digest == content_digest(tokens) {
+    if digest == content_digest_all(tokens, private) {
         Coverage::Covered {
             created_at: header.created_at,
-            notes: tokens.len(),
+            notes: held,
         }
     } else {
         Coverage::Stale {
             created_at: header.created_at,
             in_file: header.token_count,
-            held: tokens.len(),
+            held,
         }
     }
 }
@@ -800,19 +1051,30 @@ pub fn coverage(file: Option<&[u8]>, fingerprint: &str, tokens: &[HeldToken]) ->
 /// Returns only `Missing`, `Covered` and `Stale` — the other variants are
 /// statements about a file, and there is no file here.
 pub fn coverage_of_record(record: Option<&BackupRecord>, tokens: &[HeldToken]) -> Coverage {
+    coverage_of_record_all(record, tokens, &PrivateBackup::default())
+}
+
+/// [`coverage_of_record`], counting private notes and waiting owner values
+/// too. See [`coverage_all`].
+pub fn coverage_of_record_all(
+    record: Option<&BackupRecord>,
+    tokens: &[HeldToken],
+    private: &PrivateBackup,
+) -> Coverage {
+    let held = tokens.len() + private.ids().len();
     let Some(record) = record else {
         return Coverage::Missing;
     };
-    if digest_of_ids(record.ids.iter().map(String::as_str)) == content_digest(tokens) {
+    if digest_of_ids(record.ids.iter().map(String::as_str)) == content_digest_all(tokens, private) {
         Coverage::Covered {
             created_at: record.at,
-            notes: tokens.len(),
+            notes: held,
         }
     } else {
         Coverage::Stale {
             created_at: record.at,
             in_file: record.notes(),
-            held: tokens.len(),
+            held,
         }
     }
 }
@@ -822,7 +1084,17 @@ pub fn coverage_of_record(record: Option<&BackupRecord>, tokens: &[HeldToken]) -
 /// Built from the same tokens that went into the file, so the digest cannot
 /// drift from the one in its header.
 pub fn record_for(tokens: &[HeldToken], at: i64, whence: Option<String>) -> BackupRecord {
-    let mut ids: Vec<String> = tokens.iter().map(|t| t.id.clone()).collect();
+    record_for_all(tokens, &PrivateBackup::default(), at, whence)
+}
+
+/// [`record_for`], for a backup that was sealed with `private` in it.
+pub fn record_for_all(
+    tokens: &[HeldToken],
+    private: &PrivateBackup,
+    at: i64,
+    whence: Option<String>,
+) -> BackupRecord {
+    let mut ids: Vec<String> = tokens.iter().map(|t| t.id.clone()).chain(private.ids()).collect();
     // Sorted on the way in, because `covers` binary-searches and a record
     // read back from disk is trusted to be in order.
     ids.sort_unstable();
@@ -1368,6 +1640,7 @@ mod tests {
     #[test]
     fn restore_clears_the_contents_even_if_the_counter_does_not() {
         let contents = BackupContents {
+            private: Default::default(),
             tokens: vec![token(1, Some(30))],
             pending: vec![pending(44)],
             next_owner_index: Some(2),
@@ -1385,6 +1658,7 @@ mod tests {
     #[test]
     fn restore_handles_a_file_with_no_counter() {
         let contents = BackupContents {
+            private: Default::default(),
             tokens: vec![token(1, Some(6))],
             pending: vec![],
             next_owner_index: None,
@@ -1472,6 +1746,7 @@ mod tests {
     #[test]
     fn a_fabricated_note_never_reaches_the_store() {
         let contents = BackupContents {
+            private: Default::default(),
             tokens: vec![token(1, None), fabricated(0xF0, 500_000_000), token(2, None)],
             pending: vec![],
             next_owner_index: Some(5),
@@ -1528,6 +1803,7 @@ mod tests {
         let mut fake = fabricated(0xF0, 1);
         fake.owner_index = Some(44);
         let contents = BackupContents {
+            private: Default::default(),
             tokens: vec![fake],
             pending: vec![],
             next_owner_index: Some(2),

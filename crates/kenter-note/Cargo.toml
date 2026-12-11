@@ -1,0 +1,17 @@
+[package]
+name = "kenter-note"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Private-mode note hashes and tree, as the circuit and the contract compute them. Pure Rust, wasm-safe."
+
+[dependencies]
+ark-bn254 = { version = "0.6", default-features = false, features = ["scalar_field"] }
+ark-ff = { version = "0.6", default-features = false }
+taceo-poseidon2 = { version = "=0.3.2", default-features = false, features = ["bn254", "t4"] }
+
+# On wasm32 the field crates' random source (unused here, but compiled in)
+# needs the browser's. Target-scoped, as in kenter-wallet.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }

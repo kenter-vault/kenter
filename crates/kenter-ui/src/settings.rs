@@ -112,6 +112,7 @@ pub fn local(net: Network, account: Option<&str>) -> SettingsView {
         // session has them. Absent reads as "not known", not as "fine".
         backup: None,
         rpc_edit: None,
+        private: false,
     }
 }
 
@@ -125,6 +126,30 @@ pub async fn with_backup(
     store: &kenter_wallet::FileStore,
 ) -> SettingsView {
     use kenter_wallet::backup::Coverage;
+
+    // A private wallet: its kind, its contracts, and a backup story of its
+    // own. Every private note comes from the seed, so the recovery phrase
+    // is a complete backup; a file only makes a restore faster.
+    if crate::private_wallet::is_private(store).await {
+        view.private = true;
+        view.rows.push(("kind".into(), "private - fixed when this wallet was made".into()));
+        let contracts: Vec<String> = crate::private_wallet::entries()
+            .iter()
+            .map(|e| format!("{} in {}", crate::private_wallet::fmt_short(e.denomination, e), e.contract))
+            .collect();
+        view.rows.push(("private contracts".into(), contracts.join("; ")));
+        use kenter_wallet::private_notes::PrivateStore;
+        // True once this copy has looked for its notes from the seed; a
+        // restored one that has not may be missing notes.
+        let (line, at_risk) = if store.seed_scan_due().await.unwrap_or(true) {
+            ("restored, and not yet looked for from the recovery phrase: notes may be missing until it is".to_string(), true)
+        } else {
+            ("your recovery phrase restores every note; a saved file makes a restore faster".to_string(), false)
+        };
+        view.rows.push(("backup".into(), line.clone()));
+        view.backup = Some((line, at_risk));
+        return view;
+    }
 
     let coverage = match crate::backup::coverage(store).await {
         Ok(c) => c,

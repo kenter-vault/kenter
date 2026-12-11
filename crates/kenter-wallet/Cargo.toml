@@ -18,6 +18,10 @@ testing = []
 kenter-crypto = { path = "../kenter-crypto" }
 # Custody trait (wasm-safe SoftVault; native KeycardVault lives in stellar-keycard).
 kenter-vault = { path = "../kenter-vault" }
+# Private-mode note hashes and tree (wasm-safe).
+kenter-note = { path = "../kenter-note" }
+# Contract addresses in private-note records are checked against their bytes.
+stellar-strkey = { workspace = true }
 
 # Backup sealing: same AEAD family the vault uses (XSalsa20-Poly1305).
 crypto_secretbox = { workspace = true }

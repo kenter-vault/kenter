@@ -1,0 +1,15 @@
+# What kenter-prover is built from. Read by fetch.sh and by build.rs.
+# CIRCUIT_SHA is circuits/compiled/kenter_note_d32.json in this repository.
+NOIR_TAG=v1.0.0-beta.9
+NOIR_COMMIT=6abff2f16e1c1314ba30708d1cf032a536de3d19
+BBJS=0.87.0
+BBJS_TGZ_SHA=e091461440ba1a868734586b79e265ea07a6f502e9bf6180131e56a50c5ab6a9
+# npm's own published value for the same package (registry.npmjs.org,
+# @aztec/bb.js 0.87.0, dist.integrity), so the package can be checked
+# against what npm states and not only against a first download.
+BBJS_NPM_INTEGRITY=sha512-1tGxrJc/or9p4zwP7yvSLHU0z0N/DQGLfIeTYRdlQQPBMcnKX51rMI0PJ07/zZj0XxwHVFlqtV+PqvFBszIPwA==
+WASM_SHA=5b5e31f4ff31ccf27dca431e601edd980fee9d7c9b6911d83576d13a8c4d7411
+G1_POINTS=65537
+G1_SHA=9fd9fad54cfdc61ec309e818fe7bbddad1ca7dde72cc9b1afd126b744f887078
+G2_SHA=01797bfc4de5a96f0e516a9ea4537d18786dc30cb991aca4274c95822b69c32f
+CIRCUIT_SHA=03b4dd6be60fb8bfb905c012f0cdffe963824e0995b0ddb6e71033d24592fb31

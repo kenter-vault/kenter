@@ -90,6 +90,22 @@ struct WalletState {
     /// statement about what is held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_backup: Option<BackupRecord>,
+    /// Next private-mode note index. Absent means none has been used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_note_index: Option<u32>,
+    /// The wallet's mode. Sealed, so it cannot be changed without the
+    /// credentials. Absent: none chosen (see [`crate::models::WalletMode`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<crate::models::WalletMode>,
+    /// A restored private wallet that has not yet looked for its notes
+    /// from the seed (see `PrivateStore::seed_scan_due`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    seed_scan_due: bool,
+    /// The spend account's extended public key, hex (see
+    /// `PrivateStore::spend_account`). Sealed: it names every spend note's
+    /// public key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spend_account: Option<String>,
 }
 
 /// The on-disk shape of a [`HeldToken`] (byte fields hex-encoded).
@@ -396,12 +412,42 @@ impl StoredToken {
     }
 }
 
+impl FileStore {
+    /// Refuses a record of the kind this wallet's mode excludes.
+    /// Lets a record of `kind` in, recording the wallet's mode on its first
+    /// write. So a wallet that holds anything has a mode, whoever made it
+    /// and however, and "no mode" means only "holds nothing yet".
+    fn admit(&self, kind: crate::models::WalletMode) -> Result<()> {
+        self.update_state(|state| match state.mode {
+            Some(m) if m == kind => Ok(None),
+            Some(m) => Err(WalletError::Store(format!(
+                "this is a {} wallet: it does not hold {} notes",
+                mode_name(m),
+                mode_name(kind)
+            ))),
+            None => {
+                state.mode = Some(kind);
+                Ok(Some(()))
+            }
+        })
+        .map(|_| ())
+    }
+}
+
+fn mode_name(m: crate::models::WalletMode) -> &'static str {
+    match m {
+        crate::models::WalletMode::Standard => "standard",
+        crate::models::WalletMode::Private => "private",
+    }
+}
+
 impl Store for FileStore {
     fn lock(&self) -> Result<StoreGuard> {
         self.lock_inner()
     }
 
     async fn put(&mut self, token: HeldToken) -> Result<()> {
+        self.admit(crate::models::WalletMode::Standard)?;
         let path = self.path_for(&token.id);
         let json = serde_json::to_vec_pretty(&StoredToken::from_held(&token))
             .map_err(|e| WalletError::Store(format!("encoding {}: {e}", token.id)))?;
@@ -506,6 +552,9 @@ impl Store for FileStore {
     }
 
     async fn put_pending(&mut self, pending: PendingReceive) -> Result<()> {
+        // A standard receive in progress: it names an index a payer may
+        // already have been told to pay.
+        self.admit(crate::models::WalletMode::Standard)?;
         let json = serde_json::to_vec_pretty(&pending).map_err(|e| {
             WalletError::Store(format!("encoding pending {}: {e}", pending.index))
         })?;
@@ -551,6 +600,158 @@ impl Store for FileStore {
 }
 
 /// Open `path` and take its advisory lock, waiting for any other holder.
+/// Private-mode notes: sealed records in a directory of their own, named
+/// as token records are, and a counter in the sealed state file.
+const PRIVATE_NOTES_DIR: &str = "private-notes";
+
+impl FileStore {
+    fn private_dir(&self, name: &str) -> Result<PathBuf> {
+        let dir = self.state_path.with_file_name(name);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| WalletError::Store(format!("creating {}: {e}", dir.display())))?;
+        Ok(dir)
+    }
+
+    /// Every sealed record in a directory, opened. One that cannot be
+    /// opened is an error, never skipped: it may be a note.
+    fn sealed_records(&self, dir: &Path) -> Result<Vec<(PathBuf, zeroize::Zeroizing<Vec<u8>>)>> {
+        let listing = std::fs::read_dir(dir)
+            .map_err(|e| WalletError::Store(format!("listing {}: {e}", dir.display())))?;
+        let mut out = Vec::new();
+        for entry in listing {
+            let path = entry.map_err(|e| WalletError::Store(format!("listing {}: {e}", dir.display())))?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some(RECORD_EXT) {
+                continue;
+            }
+            let raw = std::fs::read(&path)
+                .map_err(|e| WalletError::Store(format!("reading {}: {e}", path.display())))?;
+            out.push((path, unseal(&self.creds, &raw)?));
+        }
+        Ok(out)
+    }
+}
+
+impl crate::private_notes::PrivateStore for FileStore {
+    async fn allocate_note_index(&mut self) -> Result<u32> {
+        // The advance is written before the index is returned, so a crash
+        // can use an index up and never give one out twice.
+        let index = self.update_state(|state| {
+            let index = state.next_note_index.unwrap_or(0);
+            let next = index.checked_add(1).filter(|v| *v < 0x8000_0000);
+            state.next_note_index = Some(next.ok_or_else(crate::private_notes::index_spent)?);
+            Ok(Some(index))
+        })?;
+        Ok(index.expect("allocation always writes"))
+    }
+
+    async fn advance_note_index(&mut self, to: u32) -> Result<u32> {
+        let mut current = 0;
+        let moved = self.update_state(|state| {
+            current = state.next_note_index.unwrap_or(0);
+            if to <= current {
+                return Ok(None);
+            }
+            state.next_note_index = Some(to);
+            Ok(Some(to))
+        })?;
+        Ok(moved.unwrap_or(current))
+    }
+
+    async fn put_note(&mut self, note: &crate::private_notes::PrivateNote) -> Result<()> {
+        self.admit(crate::models::WalletMode::Private)?;
+        let dir = self.private_dir(PRIVATE_NOTES_DIR)?;
+        let id = format!("{}/{}/{}", note.target.network, note.target.contract, note.id());
+        write_atomic(&self.sealed_path(&dir, "private-note", &id), &seal(&self.creds, &note.to_json()?)?)
+    }
+
+    async fn wallet_mode(&self) -> Result<Option<crate::models::WalletMode>> {
+        Ok(self.read_state()?.mode)
+    }
+
+    async fn seed_scan_due(&self) -> Result<bool> {
+        Ok(self.read_state()?.seed_scan_due)
+    }
+
+    async fn set_seed_scan_due(&mut self, due: bool) -> Result<()> {
+        self.update_state(|state| {
+            if state.seed_scan_due == due {
+                return Ok(None);
+            }
+            state.seed_scan_due = due;
+            Ok(Some(()))
+        })?;
+        Ok(())
+    }
+
+    async fn spend_account(&self) -> Result<Option<[u8; 65]>> {
+        let Some(text) = self.read_state()?.spend_account else {
+            return Ok(None);
+        };
+        let bytes = hex::decode(&text).map_err(|_| WalletError::Store("the stored spend account is not hex".into()))?;
+        let bytes: [u8; 65] = bytes.try_into().map_err(|_| WalletError::Store("the stored spend account is not 65 bytes".into()))?;
+        Ok(Some(bytes))
+    }
+
+    async fn set_spend_account(&mut self, account: [u8; 65]) -> Result<()> {
+        let text = hex::encode(account);
+        self.update_state(|state| {
+            if state.spend_account.as_deref() == Some(text.as_str()) {
+                return Ok(None);
+            }
+            state.spend_account = Some(text.clone());
+            Ok(Some(()))
+        })?;
+        Ok(())
+    }
+
+    async fn set_wallet_mode(&mut self, mode: crate::models::WalletMode) -> Result<()> {
+        use crate::models::WalletMode;
+        match self.read_state()?.mode {
+            Some(m) if m == mode => return Ok(()),
+            Some(m) => {
+                return Err(WalletError::Store(format!(
+                    "this wallet is {} and stays so; make a new wallet for {} notes",
+                    mode_name(m),
+                    mode_name(mode)
+                )))
+            }
+            None => {}
+        }
+        let holds_other = match mode {
+            WalletMode::Private => !Store::all(self).await?.is_empty() || !Store::pending(self).await?.is_empty(),
+            WalletMode::Standard => !crate::private_notes::PrivateStore::notes(self).await?.is_empty(),
+        };
+        if holds_other {
+            return Err(WalletError::Store(format!(
+                "this wallet already holds notes of another kind and cannot be made {}",
+                mode_name(mode)
+            )));
+        }
+        self.update_state(|state| match state.mode {
+            None => {
+                state.mode = Some(mode);
+                Ok(Some(()))
+            }
+            Some(m) if m == mode => Ok(None),
+            Some(_) => Err(WalletError::Store("the wallet's mode changed while it was being set".into())),
+        })?;
+        Ok(())
+    }
+
+    async fn notes(&self) -> Result<Vec<crate::private_notes::PrivateNote>> {
+        let dir = self.private_dir(PRIVATE_NOTES_DIR)?;
+        let mut out = Vec::new();
+        for (path, plain) in self.sealed_records(&dir)? {
+            out.push(crate::private_notes::PrivateNote::from_json(&plain).map_err(|e| {
+                WalletError::Store(format!("{}: {e}", path.display()))
+            })?);
+        }
+        out.sort_by_key(|n| (n.created_at, n.commitment));
+        Ok(out)
+    }
+
+}
+
 fn lock_file(path: &Path) -> Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -631,6 +832,247 @@ mod tests {
             exports: Default::default(),
             marked_spent: false,
         }
+    }
+
+    fn sample_note() -> crate::private_notes::PrivateNote {
+        use crate::private_notes::*;
+        use kenter_vault::notekey::{public_of, NoteScheme, NoteSecret};
+        let secret = |b: u8| {
+            let mut x = [b; 32];
+            x[0] = 0;
+            NoteSecret::from_bytes(x)
+        };
+        let public = public_of(&[3u8; 32]).unwrap();
+        let own = crate::private::OwnNote { public, nk: secret(1), blind: secret(2) };
+        PrivateNote {
+            target: Target {
+                network: "testnet".into(),
+                contract: "CACAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAINCW".into(),
+                contract_bytes: [4; 32],
+                asset: "CASSET".into(),
+                denomination: 170_141_183_460_469_231_731_687_303_715_884_105_727,
+                // i128::MAX: a JSON number would not hold it.
+            },
+            key: NoteKey::Derived { scheme: NoteScheme::Bearer, n: 6 },
+            public,
+            nk: secret(1),
+            blind: secret(2),
+            commitment: own.commitment().unwrap().to_bytes(),
+            position: None,
+            state: NoteState::Pending,
+            origin: NoteOrigin::Deposit,
+            created_at: 5,
+            paid_to: Some(Outgoing { successor: [9; 32], valid_until: 77 }),
+            handed_on: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_wallet_mode_is_set_once_and_keeps_out_the_other_kind() {
+        use crate::models::WalletMode;
+        use crate::private_notes::PrivateStore;
+        let root = tmp_root("mode");
+        let mut store = FileStore::open(&root, test_creds()).unwrap();
+        // None chosen: either kind may be held (a wallet the command line made).
+        assert_eq!(store.wallet_mode().await.unwrap(), None);
+        store.set_wallet_mode(WalletMode::Private).await.unwrap();
+        store.set_wallet_mode(WalletMode::Private).await.unwrap();
+        assert!(store.set_wallet_mode(WalletMode::Standard).await.is_err(), "the mode never changes");
+        // Kept across a restart, and sealed with the rest of the state.
+        let mut store = FileStore::open(&root, test_creds()).unwrap();
+        assert_eq!(store.wallet_mode().await.unwrap(), Some(WalletMode::Private));
+        store.put_note(&sample_note()).await.unwrap();
+        assert!(store.put(sample("t1", 1)).await.is_err(), "a private wallet holds no printed notes");
+
+        // A standard wallet refuses private notes.
+        let mut standard = FileStore::open(&tmp_root("mode-std"), test_creds()).unwrap();
+        standard.set_wallet_mode(WalletMode::Standard).await.unwrap();
+        standard.put(sample("t1", 1)).await.unwrap();
+        assert!(standard.put_note(&sample_note()).await.is_err());
+
+        // The first write records the mode, so a wallet holding anything
+        // has one, however it was made.
+        let mut first = FileStore::open(&tmp_root("mode-first"), test_creds()).unwrap();
+        first.put(sample("t1", 1)).await.unwrap();
+        assert_eq!(first.wallet_mode().await.unwrap(), Some(WalletMode::Standard));
+        assert!(first.set_wallet_mode(WalletMode::Private).await.is_err());
+        assert!(first.put_note(&sample_note()).await.is_err());
+        let mut first = FileStore::open(&tmp_root("mode-first-priv"), test_creds()).unwrap();
+        first.put_note(&sample_note()).await.unwrap();
+        assert_eq!(first.wallet_mode().await.unwrap(), Some(WalletMode::Private));
+        assert!(first.put(sample("t1", 1)).await.is_err());
+
+        // A standard receive in progress is standard too.
+        let mut asking = FileStore::open(&tmp_root("mode-pending"), test_creds()).unwrap();
+        asking
+            .put_pending(PendingReceive { index: 1, commitment: [7u8; 32], created_at: 1 })
+            .await
+            .unwrap();
+        assert_eq!(asking.wallet_mode().await.unwrap(), Some(WalletMode::Standard));
+        assert!(asking.put_note(&sample_note()).await.is_err());
+    }
+
+    /// A file restore of a private wallet leaves a seed scan due,
+    /// kept in the sealed state.
+    #[tokio::test]
+    async fn restoring_a_private_wallet_leaves_a_seed_scan_due() {
+        use crate::models::WalletMode;
+        use crate::private_notes::PrivateStore;
+        let (a, b) = (tmp_root("scan-due-a"), tmp_root("scan-due-b"));
+        let mut private = FileStore::open(&a, test_creds()).unwrap();
+        private.set_wallet_mode(WalletMode::Private).await.unwrap();
+        let file = crate::backup::export_all(&mut private, &[7; 32], &crate::backup::SeedSource::software("fp"), 1)
+            .await
+            .unwrap();
+        let contents = crate::backup::decode(&[7; 32], "fp", &file).unwrap();
+        let mut fresh = FileStore::open(&b, test_creds()).unwrap();
+        assert!(!fresh.seed_scan_due().await.unwrap());
+        crate::backup::settle_mode(&mut fresh, &contents).await.unwrap();
+        assert!(fresh.seed_scan_due().await.unwrap(), "survives in the sealed state");
+        let reopened = FileStore::open(&b, test_creds()).unwrap();
+        assert!(reopened.seed_scan_due().await.unwrap());
+        fresh.set_seed_scan_due(false).await.unwrap();
+        assert!(!fresh.seed_scan_due().await.unwrap());
+    }
+
+    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// The spend account key is kept in the sealed state: it survives a
+    /// reopen and is not in the clear on disk.
+    #[tokio::test]
+    async fn the_spend_account_is_kept_sealed() {
+        use crate::private_notes::PrivateStore;
+        let root = tmp_root("spend-account");
+        let mut store = FileStore::open(&root, test_creds()).unwrap();
+        assert_eq!(store.spend_account().await.unwrap(), None);
+        let mut account = [0xab_u8; 65];
+        account[0] = 2;
+        store.set_spend_account(account).await.unwrap();
+        assert_eq!(FileStore::open(&root, test_creds()).unwrap().spend_account().await.unwrap(), Some(account));
+        let needle = hex::encode(&account[1..17]);
+        for entry in walk(&root) {
+            let text = String::from_utf8_lossy(&std::fs::read(&entry).unwrap()).to_lowercase();
+            assert!(!text.contains(&needle), "the account key is in the clear in {}", entry.display());
+        }
+    }
+
+    /// The file backup carries the mode, and a restore records it, or is
+    /// refused by a wallet already of the other kind.
+    #[tokio::test]
+    async fn the_backup_carries_the_wallet_mode() {
+        use crate::backup::{decode, export_all, restore_private, SeedSource};
+        use crate::models::WalletMode;
+        use crate::private_notes::PrivateStore;
+        let mut private = FileStore::open(&tmp_root("mode-bk"), test_creds()).unwrap();
+        private.set_wallet_mode(WalletMode::Private).await.unwrap();
+        private.put_note(&sample_note()).await.unwrap();
+        let file = export_all(&mut private, &[7; 32], &SeedSource::software("fp"), 9).await.unwrap();
+        let contents = decode(&[7; 32], "fp", &file).unwrap();
+        assert_eq!(contents.private.wallet_mode, Some(WalletMode::Private));
+
+        let mut fresh = FileStore::open(&tmp_root("mode-bk-fresh"), test_creds()).unwrap();
+        restore_private(&mut fresh, &contents.private).await.unwrap();
+        assert_eq!(fresh.wallet_mode().await.unwrap(), Some(WalletMode::Private));
+        assert_eq!(fresh.notes().await.unwrap().len(), 1);
+
+        let mut standard = FileStore::open(&tmp_root("mode-bk-std"), test_creds()).unwrap();
+        standard.set_wallet_mode(WalletMode::Standard).await.unwrap();
+        assert!(restore_private(&mut standard, &contents.private).await.is_err());
+        assert!(standard.notes().await.unwrap().is_empty());
+
+        // A standard wallet's backup carries its mode too, with no notes.
+        let file = export_all(&mut standard, &[7; 32], &SeedSource::software("fp"), 9).await.unwrap();
+        assert_eq!(decode(&[7; 32], "fp", &file).unwrap().private.wallet_mode, Some(WalletMode::Standard));
+    }
+
+    /// A file's kind is settled before anything is written: a file
+    /// that mixes kinds, or contradicts its own mode, writes nothing.
+    #[tokio::test]
+    async fn a_restore_settles_the_kind_before_writing() {
+        use crate::backup::{decode, export_all, restore, settle_mode, SeedSource};
+        use crate::models::WalletMode;
+        use crate::private_notes::PrivateStore;
+        let mut private = FileStore::open(&tmp_root("settle-src"), test_creds()).unwrap();
+        private.put_note(&sample_note()).await.unwrap();
+        let file = export_all(&mut private, &[7; 32], &SeedSource::software("fp"), 9).await.unwrap();
+        let mut contents = decode(&[7; 32], "fp", &file).unwrap();
+
+        // Unmarked, the notes say which kind: a CLI file from before the
+        // mode was recorded.
+        contents.private.wallet_mode = None;
+        let mut fresh = FileStore::open(&tmp_root("settle-fresh"), test_creds()).unwrap();
+        settle_mode(&mut fresh, &contents).await.unwrap();
+        assert_eq!(fresh.wallet_mode().await.unwrap(), Some(WalletMode::Private));
+
+        // Both kinds in one file: refused, nothing written.
+        contents.tokens.push(sample("t1", 1));
+        let mut target = FileStore::open(&tmp_root("settle-mixed"), test_creds()).unwrap();
+        assert!(settle_mode(&mut target, &contents).await.is_err());
+        assert_eq!(target.wallet_mode().await.unwrap(), None);
+        assert!(target.all().await.unwrap().is_empty());
+
+        // Standard notes in a file that says private: refused.
+        contents.private.notes.clear();
+        contents.private.wallet_mode = Some(WalletMode::Private);
+        assert!(settle_mode(&mut target, &contents).await.is_err());
+
+        // A plain standard file settles standard, and restores.
+        contents.private.wallet_mode = None;
+        settle_mode(&mut target, &contents).await.unwrap();
+        restore(&mut target, &contents).await.unwrap();
+        assert_eq!(target.wallet_mode().await.unwrap(), Some(WalletMode::Standard));
+    }
+
+    #[tokio::test]
+    async fn private_notes_and_the_counter_persist() {
+        use crate::private_notes::*;
+        let root = tmp_root("private");
+        let note = sample_note();
+        {
+            let mut store = FileStore::open(&root, test_creds()).unwrap();
+            assert_eq!(store.allocate_note_index().await.unwrap(), 0);
+            assert_eq!(store.allocate_note_index().await.unwrap(), 1);
+            store.put_note(&note).await.unwrap();
+        }
+        let mut store = FileStore::open(&root, test_creds()).unwrap();
+        assert_eq!(store.notes().await.unwrap(), vec![note.clone()]);
+        assert_eq!(store.allocate_note_index().await.unwrap(), 2);
+        assert_eq!(store.advance_note_index(1).await.unwrap(), 3);
+        assert_eq!(store.advance_note_index(10).await.unwrap(), 10);
+        assert_eq!(store.allocate_note_index().await.unwrap(), 10);
+
+        // Writing a note again replaces its record.
+        let mut held = note.clone();
+        held.state = NoteState::Held;
+        held.position = Some(3);
+        store.put_note(&held).await.unwrap();
+        assert_eq!(store.notes().await.unwrap(), vec![held]);
+        // Private records are not taken for tokens, nor tokens for them.
+        assert!(store.all().await.unwrap().is_empty());
+
+        // Nothing readable on disk, and no name that says what a file is.
+        let dir = root.join(PRIVATE_NOTES_DIR);
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let raw = std::fs::read(&path).unwrap();
+            assert!(crate::sealed::is_sealed(&raw));
+            assert!(!String::from_utf8_lossy(&raw).contains("CACAIBAEAQ"));
+            assert!(!path.file_name().unwrap().to_string_lossy().contains(&note.id()));
+        }
+        // A record that does not open is an error, not a missing note.
+        std::fs::write(dir.join("bad.rec"), b"not sealed").unwrap();
+        assert!(store.notes().await.is_err());
     }
 
     #[tokio::test]
