@@ -3456,6 +3456,7 @@ dependencies = [
  "serde_json",
  "stellar-strkey 0.0.16",
  "tokio",
+ "tracing",
  "zeroize",
 ]
 
@@ -3490,8 +3491,10 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "hex",
+ "kenter-client",
  "kenter-crypto",
  "kenter-network",
+ "kenter-relayer",
  "openssl",
  "rand 0.8.5",
  "reqwest",
@@ -3504,6 +3507,7 @@ dependencies = [
  "tower-http 0.5.2",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

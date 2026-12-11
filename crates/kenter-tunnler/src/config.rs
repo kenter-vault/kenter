@@ -23,6 +23,13 @@ pub const PROXY_PATHS: &[&str] = &["/kenter/health", "/kenter/extend"];
 /// has no body.
 pub const MAX_PROXY_BODY: usize = 64 * 1024;
 
+/// Relayed spends one client IP may ask for per window, in seconds, before
+/// it is turned away for the block, in seconds. A payment of several notes
+/// is one request per note, so a wallet paying a dozen notes stays inside.
+pub const RELAYER_LIMIT_WINDOW: u64 = 600;
+pub const RELAYER_LIMIT_MAX: u32 = 30;
+pub const RELAYER_LIMIT_BLOCK: u64 = 600;
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub host: String,

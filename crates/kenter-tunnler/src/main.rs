@@ -12,6 +12,8 @@ mod ws;
 mod local_tunnel_test;
 #[cfg(test)]
 mod multi_node_test;
+#[cfg(test)]
+mod relayer_mount_test;
 
 use std::sync::Arc;
 
@@ -105,8 +107,26 @@ async fn main() {
         }
     });
 
+    // The private-spend relayer, when the operator has given it a key. A
+    // relayer that cannot run is logged and left off; the tunnler runs on.
+    let relayer = match kenter_relayer::service::from_env(&state.config.soroban_network_passphrase) {
+        kenter_relayer::service::Start::Off => {
+            info!("private-spend relayer off (no KENTER_RELAYER_SECRET)");
+            None
+        }
+        kenter_relayer::service::Start::On(r) => {
+            info!(account = %r.account(), network = r.network(), "private-spend relayer ON at /relayer");
+            r.start().await;
+            Some(r)
+        }
+        kenter_relayer::service::Start::Refused(why) => {
+            tracing::warn!("private-spend relayer NOT started: {why}");
+            None
+        }
+    };
+
     // Build router
-    let app = server::build_router(state);
+    let app = server::build_router(state, relayer.as_ref());
 
     // Start server
     let listener = tokio::net::TcpListener::bind(bind_addr)

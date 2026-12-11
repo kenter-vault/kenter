@@ -424,6 +424,7 @@ async fn sync_one(store: &mut FileStore, dir: &std::path::Path, net: Network, e:
 pub fn sample() -> WalletView {
     let ten = PrivateEntry {
         code: "USDC",
+        issuer: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
         asset: "CASSET",
         decimals: 7,
         denomination: 100_000_000,
@@ -463,6 +464,7 @@ mod tests {
 
     const TEN: PrivateEntry = PrivateEntry {
         code: "USDC",
+        issuer: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
         asset: "CASSET",
         decimals: 7,
         denomination: 100_000_000,

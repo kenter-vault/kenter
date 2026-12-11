@@ -1,8 +1,8 @@
 //! A relayer's wire format, and a client for it.
 //!
 //! A relayer submits private-mode spends from its own account (the service
-//! is `kenter-relayer`). Byte fields are hex; amounts are decimal strings in
-//! the asset's smallest unit.
+//! is `kenter-relayer`, which a tunnler mounts at `/relayer`). Byte fields
+//! are hex; amounts are decimal strings in the asset's smallest unit.
 
 use serde::{Deserialize, Serialize};
 

@@ -18,6 +18,9 @@ pub struct AppState {
     pub connections: ConnectionMap,
     pub challenges: ChallengeStore,
     pub rate_limiter: RateLimiter,
+    /// Relayed spends per client IP. Every POST counts: each costs a
+    /// simulation, and a send if it passes.
+    pub relayer_limiter: RateLimiter,
     /// If Some, roster membership is enforced during auth.
     pub roster: Option<RosterCache>,
 }
@@ -37,6 +40,11 @@ impl AppState {
             connections: ConnectionMap::new(),
             challenges,
             rate_limiter,
+            relayer_limiter: RateLimiter::new(
+                crate::config::RELAYER_LIMIT_WINDOW,
+                crate::config::RELAYER_LIMIT_MAX,
+                crate::config::RELAYER_LIMIT_BLOCK,
+            ),
             roster,
         }
     }

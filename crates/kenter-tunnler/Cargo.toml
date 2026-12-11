@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [features]
 # Mainnet defaults for the roster RPC (`config.rs`); see kenter-client's.
-mainnet = []
+mainnet = ["kenter-relayer/mainnet"]
 # Build OpenSSL from source instead of linking the system's, so one Linux
 # build runs on any distribution with glibc >= 2.31 (packaging/relay).
 vendored-openssl = ["dep:openssl", "openssl/vendored"]
@@ -20,6 +20,8 @@ vendored-openssl = ["dep:openssl", "openssl/vendored"]
 [dependencies]
 kenter-crypto = { path = "../kenter-crypto" }
 kenter-network = { path = "../kenter-network" }
+# The private-spend relayer, mounted at /relayer when KENTER_RELAYER_SECRET is set.
+kenter-relayer = { path = "../kenter-relayer" }
 
 # Web framework + WebSocket
 axum = { version = "0.7", features = ["ws"] }
@@ -68,4 +70,6 @@ stellar-xdr = { version = "23", features = ["std", "curr"] }
 dotenvy = "0.15"
 
 [dev-dependencies]
+kenter-client = { path = "../kenter-client" }
+zeroize = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

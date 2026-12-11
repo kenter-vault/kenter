@@ -16,8 +16,10 @@ use crate::proxy::proxy_handler;
 use crate::state::AppState;
 use crate::ws::handle_connection;
 
-pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
+/// The tunnler's routes, and the private-spend relayer's under `/relayer`
+/// when there is one.
+pub fn build_router(state: Arc<AppState>, relayer: Option<&kenter_relayer::service::Service>) -> Router {
+    let router = Router::new()
         .route("/connect", get(ws_upgrade_handler))
         .route("/health", get(health_handler))
         .route(
@@ -28,8 +30,42 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             // limit makes an oversized request 413 instead of a 2 MB read.
             post(proxy_handler).layer(DefaultBodyLimit::max(MAX_PROXY_BODY)),
         )
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .with_state(Arc::clone(&state));
+    let router = match relayer {
+        Some(r) => router.nest(
+            "/relayer",
+            r.router().layer(axum::middleware::from_fn_with_state(state, relayer_limit)),
+        ),
+        None => router,
+    };
+    router.layer(TraceLayer::new_for_http())
+}
+
+/// The relayer's limit per client IP. Only POSTs count: asking what a
+/// relayer serves is free.
+async fn relayer_limit(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if req.method() != axum::http::Method::POST {
+        return next.run(req).await;
+    }
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0)
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+    let ip = client_ip(peer, req.headers(), &state.config.trusted_proxies);
+    if state.relayer_limiter.check(ip).is_err() {
+        let out = kenter_relayer::Outcome {
+            error: Some("too many relayed spends from this address; try again later or another relayer".into()),
+            ..Default::default()
+        };
+        return (axum::http::StatusCode::TOO_MANY_REQUESTS, axum::Json(out)).into_response();
+    }
+    state.relayer_limiter.record_failure(ip);
+    next.run(req).await
 }
 
 async fn ws_upgrade_handler(

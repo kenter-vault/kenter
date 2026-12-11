@@ -15,6 +15,8 @@
 //! call is simulated before anything is sent, so a spend that cannot land
 //! costs the relayer nothing.
 
+pub mod service;
+
 use std::collections::HashMap;
 
 use kenter_client::network::PrivateEntry;
@@ -233,6 +235,7 @@ mod tests {
     const USDC: &str = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
     const ONE: PrivateEntry = PrivateEntry {
         code: "USDC",
+        issuer: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
         asset: USDC,
         decimals: 7,
         denomination: 10_000_000,

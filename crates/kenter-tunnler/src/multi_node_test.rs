@@ -137,7 +137,7 @@ async fn boot_relay() -> u16 {
         .await
         .expect("bind ephemeral port");
     let port = listener.local_addr().unwrap().port();
-    let router = build_router(state);
+    let router = build_router(state, None);
     tokio::spawn(async move {
         axum::serve(
             listener,

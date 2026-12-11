@@ -54,7 +54,7 @@ impl RequestHandler for EchoHandler {
     }
 }
 
-fn test_config(server_secret: String) -> AppConfig {
+pub(crate) fn test_config(server_secret: String) -> AppConfig {
     AppConfig {
         host: "127.0.0.1".into(),
         port: 0, // unused: we bind the listener ourselves
@@ -120,7 +120,7 @@ async fn local_tunnel_roundtrip_and_what_the_proxy_refuses() {
         .expect("bind ephemeral port");
     let port = listener.local_addr().unwrap().port();
 
-    let router = build_router(state);
+    let router = build_router(state, None);
     tokio::spawn(async move {
         axum::serve(
             listener,

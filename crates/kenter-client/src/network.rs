@@ -69,6 +69,8 @@ pub struct TokenEntry {
 pub struct PrivateEntry {
     /// The asset's code, as shown.
     pub code: &'static str,
+    /// The classic asset's issuer, which a trustline names.
+    pub issuer: &'static str,
     /// The asset's Stellar Asset Contract.
     pub asset: &'static str,
     pub decimals: u32,
@@ -134,15 +136,19 @@ pub const MAINNET_TOKENS: &[TokenEntry] = &[TokenEntry {
 /// the one mint from `KENTER_TESTNET_MINT` (or `KENTER_MINT` at run time).
 pub const TESTNET_TOKENS: &[TokenEntry] = &[];
 
+/// Test USDC's issuer on testnet.
+pub const TESTNET_USDC_ISSUER: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+
 /// Testnet's private contracts. Listed in the build, unlike its mints: a
 /// private wallet holds notes in these and nowhere else, so they are fixed
 /// for as long as the deployment lives.
 ///
-/// $10 and $1 in test USDC (issuer `GBBD47IF…LFLA5`), depth 32, both beside
+/// $10 and $1 in test USDC, depth 32, both beside
 /// one verifier.
 pub const TESTNET_PRIVATE: &[PrivateEntry] = &[
     PrivateEntry {
         code: "USDC",
+        issuer: TESTNET_USDC_ISSUER,
         asset: TESTNET_USDC_SAC,
         decimals: 7,
         denomination: 100_000_000,
@@ -150,6 +156,7 @@ pub const TESTNET_PRIVATE: &[PrivateEntry] = &[
     },
     PrivateEntry {
         code: "USDC",
+        issuer: TESTNET_USDC_ISSUER,
         asset: TESTNET_USDC_SAC,
         decimals: 7,
         denomination: 10_000_000,
@@ -160,6 +167,7 @@ pub const TESTNET_PRIVATE: &[PrivateEntry] = &[
 /// The testnet fee pool: $0.10 notes that pay a relayer.
 pub const TESTNET_PRIVATE_FEES: &[PrivateEntry] = &[PrivateEntry {
     code: "USDC",
+    issuer: TESTNET_USDC_ISSUER,
     asset: TESTNET_USDC_SAC,
     decimals: 7,
     denomination: 1_000_000,

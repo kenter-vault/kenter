@@ -4,11 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Submits private-mode spends for their holders, paid by a fee note or a redemption fee"
-
-[[bin]]
-name = "kenter-relayer"
-path = "src/main.rs"
+description = "Submits private-mode spends for their holders, paid by a fee note or a redemption fee; mounted by the tunnler"
 
 [features]
 mainnet = ["kenter-client/mainnet"]
@@ -23,3 +19,4 @@ serde_json = { workspace = true }
 hex = { workspace = true }
 stellar-strkey = { workspace = true }
 zeroize = { workspace = true }
+tracing = { workspace = true }
