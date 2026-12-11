@@ -740,8 +740,10 @@ relays spends holds a second key, the relayer key, and its account holds:
 - **The fees it collects**, as the fee asset (USDC). Fee notes are paid out
   whole to the account, so they arrive as an ordinary balance.
 
-Whoever controls the server controls that account. Keep the float small and
-sweep fees out (below). The relayer key is separate from the relay's identity
+Whoever controls the server controls that account, and the key sits in a
+process that faces the internet. Keep the XLM float small (enough for a few
+days of spends) and set a cold account so fees do not build up on the server
+(below). The relayer key is separate from the relay's identity
 key on purpose: losing it costs the account's balance and nothing else.
 
 **What the relay sees.** For each spend: the wallet's IP address, which note

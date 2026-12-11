@@ -341,6 +341,9 @@ impl Service {
     /// is past the threshold. Under the send lock, like any send.
     pub async fn sweep_if_due(&self) {
         let Some(to) = self.sweep.lock().await.clone() else { return };
+        // The balance is read and paid under the send lock, so two sweeps
+        // started together do not both try to pay the same balance.
+        let _one_at_a_time = self.ledger.sending.lock().await;
         let held = match self.ledger.rpc().get_holdings(&self.account).await {
             Ok(Some(h)) => h,
             Ok(None) => return,
@@ -361,7 +364,6 @@ impl Service {
                     kenter_client::tx::address_to_scval(&to.cold).map_err(|e| e.to_string())?,
                     kenter_client::tx::i128_to_scval(amount),
                 ];
-                let _one_at_a_time = self.ledger.sending.lock().await;
                 b.invoke(f.asset, "transfer", args).await.map(|r| r.tx_hash).map_err(|e| e.to_string())
             }
             .await;

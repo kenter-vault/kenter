@@ -32,6 +32,7 @@ fi
 if [ "${RELAYER:-}" = 1 ] && ! grep -q '^KENTER_RELAYER_SECRET=' "$ENV"; then
     printf 'KENTER_RELAYER_SECRET=%s\n' "$(python3 gen-relay-key.py)" >> "$ENV"
     echo "generated a relayer key in $ENV; fund the account the relay logs at start"
+    echo "fees stay on this server until swept: add KENTER_RELAYER_COLD and KENTER_RELAYER_SWEEP_ABOVE to $ENV"
 fi
 chown root:root "$ENV"; chmod 0600 "$ENV"   # systemd reads it as root
 

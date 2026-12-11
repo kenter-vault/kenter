@@ -289,7 +289,8 @@ if [ -n "${relayer_secret_set:-}" ]; then
     relayer=$(journalctl -u kenter-tunnler -n 50 --no-pager -o cat | grep "private-spend relayer" | tail -n 1)
     case $relayer in
     *"relayer ON"*) ok "relaying private spends: $relayer"
-        ok "fund the account named above with XLM; see docs/DEPLOY.md, \"Relaying private spends\"" ;;
+        ok "fund the account named above with XLM; see docs/DEPLOY.md, \"Relaying private spends\""
+        [ -n "$cold" ] || printf '   !!  fees stay on this server until swept: set RELAYER_COLD and RELAYER_SWEEP_ABOVE\n' ;;
     *) printf '   !!  the relayer did not start; the relay runs without it:\n       %s\n' "$relayer" ;;
     esac
 fi

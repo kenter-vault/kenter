@@ -11,6 +11,22 @@ use std::time::{Duration, Instant};
 /// so the map now has to be told when to forget.
 const SWEEP_AT: usize = 10_000;
 
+/// The key an address is limited under: an IPv4 address as it is, an IPv6
+/// address by its /64. One IPv6 client is normally given a whole /64, so
+/// keying on the full address would let it rotate through 2^64 buckets.
+pub fn limit_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+    }
+}
+
 struct RateLimitEntry {
     attempts: Vec<Instant>,
     blocked_until: Option<Instant>,
@@ -73,6 +89,7 @@ impl RateLimiter {
     /// A read. It records nothing, so a client that connects and
     /// authenticates costs it nothing.
     pub fn check(&self, ip: IpAddr) -> Result<(), String> {
+        let ip = limit_key(ip);
         let now = Instant::now();
         let Some(entry) = self.entries.get(&ip) else {
             return Ok(());
@@ -98,6 +115,7 @@ impl RateLimiter {
     /// Record a handshake that ended without authenticating, and block
     /// the address if it has now had too many.
     pub fn record_failure(&self, ip: IpAddr) {
+        let ip = limit_key(ip);
         let now = Instant::now();
         {
             let mut entry = self.entries.entry(ip).or_insert_with(|| RateLimitEntry {
@@ -128,7 +146,7 @@ impl RateLimiter {
     /// Forget an address entirely. Called on successful authentication,
     /// so a node that mistypes and then gets it right starts clean.
     pub fn reset(&self, ip: IpAddr) {
-        self.entries.remove(&ip);
+        self.entries.remove(&limit_key(ip));
     }
 
     /// Drop entries that have nothing left to say.
@@ -167,6 +185,27 @@ mod tests {
 
     fn ip(n: u8) -> IpAddr {
         IpAddr::from([10, 0, 0, n])
+    }
+
+    /// Addresses in one IPv6 /64 share a bucket, so rotating through them
+    /// does not escape a block; another /64, or an IPv4 address, does not.
+    #[test]
+    fn an_ipv6_slash_64_is_one_client() {
+        let rl = RateLimiter::new(60, 3, 300);
+        let in_64 = |n: u16| IpAddr::from([0x2001, 0xdb8, 1, 2, n, n, n, n]);
+        for n in 0..3 {
+            rl.record_failure(in_64(n));
+        }
+        assert!(rl.check(in_64(999)).is_err(), "another address in the same /64");
+        assert!(rl.check(IpAddr::from([0x2001, 0xdb8, 1, 3, 0, 0, 0, 1])).is_ok(), "another /64");
+        assert!(rl.check(ip(1)).is_ok());
+        // An IPv4-mapped address is its IPv4 address.
+        let v4 = IpAddr::from([10, 0, 0, 9]);
+        for _ in 0..3 {
+            rl.record_failure(v4);
+        }
+        let mapped = IpAddr::V6(std::net::Ipv4Addr::new(10, 0, 0, 9).to_ipv6_mapped());
+        assert!(rl.check(mapped).is_err());
     }
 
     /// A client that authenticates costs the limiter nothing.
