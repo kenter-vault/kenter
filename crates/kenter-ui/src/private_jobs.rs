@@ -383,7 +383,7 @@ pub async fn check_request(creds: kenter_wallet::StoreCredentials, text: &str) -
         lines.push(("nothing to pay".to_string(), "every note of this request is paid".to_string()));
     }
     if can_pay && private_wallet::card_custody() {
-        let each = if private_wallet::relayer().is_some() { 2 } else { 1 };
+        let each = if private_wallet::relaying() { 2 } else { 1 };
         lines.push(("card".to_string(), private_wallet::card_line(plan.pay.len() * each)));
     }
     Ok(Checked { request, state: PrivatePayState::Review { asks, lines, can_pay }, pay: plan.pay })
@@ -407,23 +407,18 @@ struct Relayed {
 async fn relayed_fees(
     store: &mut kenter_wallet::FileStore,
     dir: &std::path::Path,
-    url: &str,
+    relayers: &[String],
     request: &notes::PaymentRequest,
     pay: &[(usize, String)],
 ) -> Result<Relayed, String> {
-    let mut found: Option<(kenter_client::relayer::RelayerClient, String, String)> = None;
-    for (i, _) in pay {
-        let contract = &request.notes[*i].contract;
-        let (client, account, served) = kenter_client::relayer::serving(url, contract).await?;
-        match &found {
-            Some((_, _, pool)) if *pool != served.fee_pool => {
-                return Err("the relayer asks for fee notes from two pools for one payment".into());
-            }
-            Some(_) => {}
-            None => found = Some((client, account, served.fee_pool)),
-        }
+    // One relayer for the whole payment: its fee notes go to it, so the
+    // payments must too.
+    let contracts: Vec<&str> = pay.iter().map(|(i, _)| request.notes[*i].contract.as_str()).collect();
+    if contracts.is_empty() {
+        return Err("nothing to pay".into());
     }
-    let (client, account, pool) = found.ok_or("nothing to pay")?;
+    let (client, account, served) = kenter_client::relayer::pick(relayers, &contracts).await?;
+    let pool = served[0].fee_pool.clone();
     let entry = private_wallet::fee_entries()
         .into_iter()
         .find(|e| e.contract == pool)
@@ -488,13 +483,14 @@ pub async fn pay_request(
     // Through a relayer: one fee note per note paid, all held before the
     // first is sent, so a payment is not left half done for want of them.
     let mut relay = None;
-    if let Some(url) = private_wallet::relayer() {
+    let relayers = private_wallet::relayers();
+    if !relayers.is_empty() {
         let _ = proxy.send_event(UiEvent::PrivatePay(PrivatePayState::Working {
             done: 0,
             total,
-            what: "asking the relayer what it charges".into(),
+            what: "finding a relayer".into(),
         }));
-        match relayed_fees(&mut w.store, &dir, &url, &request, &pay).await {
+        match relayed_fees(&mut w.store, &dir, &relayers, &request, &pay).await {
             Ok(r) => relay = Some(r),
             Err(e) => return fail(0, e),
         }
@@ -637,7 +633,7 @@ pub async fn pick_for(creds: kenter_wallet::StoreCredentials, typed: &str) -> Re
         .filter_map(|id| held.iter().find(|n| n.id() == *id))
         .filter_map(|n| entries.iter().find(|e| e.contract == n.target.contract).copied())
         .collect();
-    let relayed = private_wallet::relayer().map(|_| private_wallet::relayed_redeem_line(amount, ids.len(), &first));
+    let relayed = private_wallet::relaying().then(|| private_wallet::relayed_redeem_line(amount, ids.len(), &first));
     Ok((ids, private_wallet::split_label(&pieces), private_wallet::fmt_short(amount, &first), relayed))
 }
 
@@ -700,15 +696,16 @@ pub async fn redeem_notes(
             Ok(t) => t,
             Err(e) => return fail(redeemed, e),
         };
-        let sent = match private_wallet::relayer() {
-            // Through a relayer: its fee comes out of the note. One higher
-            // than the fee the review showed is refused.
-            Some(url) => {
-                let (client, account, served) = match kenter_client::relayer::serving(&url, entry.contract).await {
+        let relayers = private_wallet::relayers();
+        let sent = match relayers.is_empty() {
+            // Through a relayer, picked for each note: its fee comes out of
+            // the note. One higher than the fee the review showed is refused.
+            false => {
+                let (client, account, served) = match kenter_client::relayer::pick(&relayers, &[entry.contract]).await {
                     Ok(r) => r,
                     Err(e) => return fail(redeemed, e),
                 };
-                let fee: i128 = served.redeem_fee.parse().unwrap_or(i128::MAX);
+                let fee: i128 = served[0].redeem_fee.parse().unwrap_or(i128::MAX);
                 if fee != private_wallet::relayer_fee(entry) as i128 {
                     return fail(redeemed, format!("the relayer now asks {fee}, not what the review showed"));
                 }
@@ -725,7 +722,7 @@ pub async fn redeem_notes(
                 .await;
                 done.map(|()| entry.denomination - fee as u64)
             }
-            None => {
+            true => {
                 let mut client =
                     PrivateClient::new(TxBuilder::new(net.rpc_client(), submitter.clone()), entry.contract);
                 notes::redeem(

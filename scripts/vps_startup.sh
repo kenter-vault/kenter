@@ -608,6 +608,21 @@ server {
         proxy_send_timeout 86400;
     }
 
+    # The private-spend relayer, when the tunnler has a relayer key. A payment
+    # carries two proofs (about 60 KB as hex), past the 64k cap above, and the
+    # relayer gives up on a request after 180 s.
+    location /relayer {
+        limit_req zone=proxy_req burst=10 nodelay;
+        client_max_body_size 128k;
+        proxy_pass http://tunnler;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_read_timeout 190;
+        proxy_send_timeout 190;
+    }
+
     location / {
         limit_req zone=proxy_req burst=20 nodelay;
 

@@ -20,7 +20,10 @@ roster contract.
 
 This keeps the relay a pure relay. It holds no token value and no key material
 beyond its own server identity, so losing or replacing the box loses nothing
-that matters. A node that loses its relay falls back to the next relay in its
+that matters. **The exception is a relay whose operator turns on the
+private-spend relayer** (`KENTER_RELAYER_SECRET`, below): that relay holds a
+second key, whose account holds XLM for fees and the fee notes it has
+collected until they are swept. A node that loses its relay falls back to the next relay in its
 list, so no single relay is a point of failure for the network.
 
 ## Structure
@@ -42,6 +45,14 @@ Routes: `/connect` (WebSocket upgrade), `/health`, and
 `/proxy/:stellar_address/*path` for POST only, to the two node paths in
 `config::PROXY_PATHS`, with a 64 KiB body limit. Everything else is refused
 before a tunnel stream is spent on it.
+
+**The private-spend relayer.** With `KENTER_RELAYER_SECRET` set, `main` starts
+`kenter_relayer::service` and `server::build_router` mounts its routes under
+`/relayer`, behind `relayer_limit`: relayed spends per client IP (by
+`client_ip`, as everywhere), a limiter of their own in `AppState`. Without the
+key, or on a build or network it cannot serve, there are no `/relayer` routes
+and the relay is as described above. The relayer's own checks, send lock,
+in-flight cap, time limit and fee sweep are in `kenter-relayer`.
 
 **Dependencies.** `kenter-crypto` (`StellarKeypair`, the server identity),
 `kenter-network` (`verify_stellar_jwt`) and the roster contract, read with

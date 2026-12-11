@@ -20,6 +20,13 @@
 #                              takes keys only).
 #   SKIP_DNS_CHECK=1           behind NAT, where DOMAIN can't resolve to an
 #                              address of this machine.
+#   RELAYER=1                  also relay private spends: makes a relayer key
+#                              here, once (docs/DEPLOY.md, "Relaying private
+#                              spends"). Its account must then be funded.
+#   RELAYER_COLD=G...          with RELAYER_SWEEP_ABOVE: sweep collected fees
+#   RELAYER_SWEEP_ABOVE=5      to this address once they pass this amount.
+#                              Kept on later runs; remove the KENTER_RELAYER_*
+#                              lines from /etc/kenter-tunnler/env to stop.
 #
 # A release downloads anonymously from GitHub. Before anything is installed,
 # SHA256SUMS must verify against the release key pinned below, every file
@@ -243,6 +250,18 @@ install -d -m 0700 /etc/kenter-tunnler
 secret=
 [ -f "$ENVF" ] && secret=$(sed -n 's/^TUNNLER_SERVER_SECRET=//p' "$ENVF")
 [ -n "$secret" ] || secret=$(python3 "$REL/gen-relay-key.py")
+# The relayer's key is a second, separate key: its account holds funds. Made
+# once when RELAYER=1 asks for it, and kept on every later run.
+relayer_secret= cold=${RELAYER_COLD:-} above=${RELAYER_SWEEP_ABOVE:-}
+if [ -f "$ENVF" ]; then
+    relayer_secret=$(sed -n 's/^KENTER_RELAYER_SECRET=//p' "$ENVF")
+    [ -n "$cold" ] || cold=$(sed -n 's/^KENTER_RELAYER_COLD=//p' "$ENVF")
+    [ -n "$above" ] || above=$(sed -n 's/^KENTER_RELAYER_SWEEP_ABOVE=//p' "$ENVF")
+fi
+[ -n "$relayer_secret" ] || [ "${RELAYER:-}" != 1 ] || relayer_secret=$(python3 "$REL/gen-relay-key.py")
+{ [ -z "$cold" ] && [ -z "$above" ]; } || { [ -n "$cold" ] && [ -n "$above" ]; } \
+    || die "set both RELAYER_COLD and RELAYER_SWEEP_ABOVE, or neither"
+[ -z "$cold" ] || [ -n "$relayer_secret" ] || die "RELAYER_COLD needs a relayer: add RELAYER=1"
 (
     umask 077
     {
@@ -250,10 +269,14 @@ secret=
         printf 'TUNNLER_HOST=127.0.0.1\nTUNNLER_PORT=%s\n' "$RELAY_PORT"
         printf 'TUNNLER_DOMAIN=%s\nROSTER_CONTRACT_ID=%s\nSOROBAN_RPC_URL=%s\n' "$DOMAIN" "$ROSTER" "$RPC"
         printf 'TUNNLER_TRUSTED_PROXIES=127.0.0.1\nTUNNLER_LOG_LEVEL=info\n'
+        [ -z "$relayer_secret" ] || printf 'KENTER_RELAYER_SECRET=%s\n' "$relayer_secret"
+        [ -z "$cold" ] || printf 'KENTER_RELAYER_COLD=%s\nKENTER_RELAYER_SWEEP_ABOVE=%s\n' "$cold" "$above"
     } > "$ENVF.new"
 )
 mv "$ENVF.new" "$ENVF"
 secret=
+relayer_secret_set=${relayer_secret:+1}
+relayer_secret=
 systemctl daemon-reload
 systemctl enable -q kenter-tunnler
 systemctl restart kenter-tunnler
@@ -262,6 +285,14 @@ systemctl is-active -q kenter-tunnler || die "the relay didn't start: journalctl
 journalctl -u kenter-tunnler -n 50 --no-pager -o cat | grep -q "roster gating ENABLED" \
     || die "the relay started without roster gating: journalctl -u kenter-tunnler -n 30"
 ok "running, roster gating on"
+if [ -n "${relayer_secret_set:-}" ]; then
+    relayer=$(journalctl -u kenter-tunnler -n 50 --no-pager -o cat | grep "private-spend relayer" | tail -n 1)
+    case $relayer in
+    *"relayer ON"*) ok "relaying private spends: $relayer"
+        ok "fund the account named above with XLM; see docs/DEPLOY.md, \"Relaying private spends\"" ;;
+    *) printf '   !!  the relayer did not start; the relay runs without it:\n       %s\n' "$relayer" ;;
+    esac
+fi
 
 # --- 5. nginx and TLS -------------------------------------------------------
 
@@ -348,6 +379,21 @@ server {
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_read_timeout 150;
         proxy_send_timeout 150;
+    }
+
+    # The private-spend relayer, when the tunnler has a relayer key. A payment
+    # carries two proofs (about 60 KB as hex), past the 64k cap above, and the
+    # relayer gives up on a request after 180 s.
+    location /relayer {
+        limit_req zone=proxy_req burst=10 nodelay;
+        client_max_body_size 128k;
+        proxy_pass http://tunnler;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_read_timeout 190;
+        proxy_send_timeout 190;
     }
 
     location / { return 404; }

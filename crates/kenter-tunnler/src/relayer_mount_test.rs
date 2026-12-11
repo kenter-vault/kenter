@@ -66,3 +66,27 @@ async fn one_address_is_turned_away_after_its_share_of_spends() {
     // Asking what it serves is not a spend.
     assert!(http.get(format!("{on}/relayer")).send().await.unwrap().status().is_success());
 }
+
+#[tokio::test]
+async fn a_wallet_finds_the_tunnler_that_relays_among_those_that_do_not() {
+    let r = relayer();
+    let account = r.account().to_string();
+    let on = serve(Some(r)).await;
+    let off = serve(None).await;
+    let contract = kenter_client::network::TESTNET.private[0].contract;
+    let candidates = vec![
+        "http://127.0.0.1:1/relayer".to_string(),
+        format!("{off}/relayer"),
+        format!("{on}/relayer"),
+    ];
+    let (client, got, served) = kenter_client::relayer::pick(&candidates, &[contract]).await.unwrap();
+    assert_eq!(got, account);
+    assert_eq!(client.url(), format!("{on}/relayer"));
+    assert_eq!(served.len(), 1);
+
+    // Only those that cannot: each is named in the answer.
+    let e = kenter_client::relayer::pick(&candidates[..2], &[contract]).await.err().unwrap();
+    assert!(e.contains("127.0.0.1:1") && e.contains(&off), "{e}");
+    // A contract this build does not list is refused by the wallet itself.
+    assert!(kenter_client::relayer::pick(&candidates, &["CNOTLISTED"]).await.is_err());
+}

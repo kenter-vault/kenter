@@ -16,6 +16,7 @@ wallet = ["dep:kenter-wallet", "dep:kenter-note"]
 mainnet = []
 
 [dependencies]
+rand = { workspace = true }
 kenter-crypto = { path = "../kenter-crypto" }
 # Optional: only for the `wallet` feature's ChainRead adapter (see src/wallet.rs).
 kenter-wallet = { path = "../kenter-wallet", optional = true }

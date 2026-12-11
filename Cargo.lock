@@ -3318,6 +3318,7 @@ dependencies = [
  "kenter-crypto",
  "kenter-note",
  "kenter-wallet",
+ "rand 0.8.5",
  "reqwest",
  "serde",
  "serde_json",

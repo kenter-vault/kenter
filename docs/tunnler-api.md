@@ -67,6 +67,34 @@ The request's method, path, headers and body (as text) go to the node in a
 `access-control-allow-headers`, `location`, `x-request-id`. Other headers
 from the node are dropped.
 
+### `GET /relayer`, `POST /relayer/pay`, `POST /relayer/redeem`
+
+Present only on a relay whose operator has given it a relayer key
+(`KENTER_RELAYER_SECRET`). A private-mode wallet sends a spend here so that
+its own Stellar account does not appear on it: the relayer submits the
+transaction from its account, paid by one fee note per spend. The wire format
+is in `crates/kenter-client/src/relayer.rs`.
+
+- `GET /relayer` says which network, which payment contracts and fee pools,
+  and which account; a wallet checks all of it against its build.
+- `POST /relayer/pay` takes a payment and the fee note that pays for it;
+  `POST /relayer/redeem` takes a redemption whose fee comes out of the note.
+
+Every amount and address is bound into the proofs, so the relayer decides
+only whether to submit. Each call is simulated first; sends go one at a time.
+
+| Status | Meaning |
+|--------|---------|
+| 200 | Sent; the body names the transaction(s) |
+| 422 | Refused; nothing was sent |
+| 429 | This client IP has asked for too many spends; try later or another relay |
+| 502 | The fee note was sent, then the payment failed |
+| 503 | Too many spends in flight on this relayer |
+
+A wallet finds relayers by asking `GET /relayer` of every relay in its
+build's list, in random order, and uses the first that passes its checks for
+the whole of one payment.
+
 ---
 
 ## Connection lifecycle
@@ -370,10 +398,14 @@ Possible errors: `target not connected`, `target is busy`,
 | Keepalive | 30 s | Server sends `ping` |
 | Stale connection sweep | 60 s | Removes dead connections and cancels their pending streams |
 
+| Relayed spends per client IP | 30 per 600 s | Then `429` for 600 s; asking `GET /relayer` is not counted |
+| Relayed spends in flight | 8 | A further one gets `503` |
+| Relayed spend | 180 s | Given up; anything sent may still land |
+
 nginx adds its own limits in front: 5 WebSocket connections per IP on
 `/connect`, 10 requests per second (burst 20) per IP on the proxy
-routes, bodies capped at 64 KiB and 10-second header and body timeouts, in
-the shipped configuration.
+routes, bodies capped at 64 KiB (128 KiB on `/relayer`) and 10-second header
+and body timeouts, in the shipped configuration.
 
 ---
 
@@ -405,6 +437,20 @@ an empty working directory so no stray `.env` is picked up.
 
 A relay built with `--features mainnet` uses mainnet's RPC and passphrase as
 its defaults.
+
+The private-spend relayer, mounted at `/relayer` when its key is set
+(`kenter_relayer::service::from_env`):
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `KENTER_RELAYER_SECRET` | *(unset → no relayer)* | The relayer's Stellar secret (`S…`). A key of its own, never `TUNNLER_SERVER_SECRET`: its account pays the XLM fee of each relayed spend and collects fee notes. |
+| `KENTER_RELAYER_RPC` | the build's RPC | Soroban RPC the relayer simulates and sends through. |
+| `KENTER_RELAYER_COLD` | *(unset)* | With `_SWEEP_ABOVE`: a `G…` account collected fees are swept to. It must hold the fee asset's trustline. |
+| `KENTER_RELAYER_SWEEP_ABOVE` | *(unset)* | With `_COLD`: the fee asset balance, in its units (`5`, `2.5`), past which the whole balance is swept. |
+
+A relayer starts only on a network whose build lists private contracts with a
+fee pool, and only if `SOROBAN_NETWORK_PASSPHRASE` is that network's. Otherwise
+the relay logs why and runs without it.
 
 ---
 

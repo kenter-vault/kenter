@@ -35,12 +35,20 @@ pub const NOTICE_RELAYED: &str = "Payments and redemptions go out through a rela
 
 /// The notice for how this wallet sends spends.
 pub fn notice() -> &'static str {
-    if relayer().is_some() { NOTICE_RELAYED } else { NOTICE }
+    if relaying() { NOTICE_RELAYED } else { NOTICE }
 }
 
-/// The relayer spends go out through, if one is set (`KENTER_RELAYER`).
-pub fn relayer() -> Option<String> {
-    std::env::var("KENTER_RELAYER").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+/// Where spends look for a relayer, in random order: `KENTER_RELAYER` if
+/// set, else the relayer route of every relay in the build's list.
+pub fn relayers() -> Vec<String> {
+    let set = std::env::var("KENTER_RELAYER").ok();
+    kenter_client::relayer::candidates(set.as_deref(), kenter_client::network::built().relays)
+}
+
+/// Whether spends go out through a relayer: the build lists relays, or
+/// `KENTER_RELAYER` names one. Which one is picked per spend.
+pub fn relaying() -> bool {
+    !relayers().is_empty()
 }
 
 /// What a relayer takes from a redemption in `entry`'s contract: exactly
@@ -101,7 +109,7 @@ pub fn shown_entries() -> Vec<PrivateEntry> {
 
 /// What the deposit page offers: fee notes only when a relayer is set.
 pub fn deposit_entries() -> Vec<PrivateEntry> {
-    if relayer().is_some() { shown_entries() } else { entries() }
+    if relaying() { shown_entries() } else { entries() }
 }
 
 /// The contracts this build lists, largest denomination first.

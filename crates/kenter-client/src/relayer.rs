@@ -91,7 +91,8 @@ impl RelayerClient {
 
     /// What it serves and charges.
     pub async fn info(&self) -> Result<Info, ClientError> {
-        let r = self.http.get(format!("{}/", self.url)).send().await.map_err(net)?;
+        // The base itself: mounted at `/relayer`, the route has no slash after.
+        let r = self.http.get(&self.url).send().await.map_err(net)?;
         r.json().await.map_err(net)
     }
 
@@ -127,6 +128,64 @@ pub async fn serving(url: &str, contract: &str) -> Result<(RelayerClient, String
     let client = RelayerClient::new(url);
     let info = client.info().await.map_err(|e| format!("{url}: {e}"))?;
     let (account, served) = accept(url, &info, contract, crate::network::built())?;
+    Ok((client, account, served))
+}
+
+/// Where a wallet looks for relayers: `override_url` (`KENTER_RELAYER`) if
+/// given, else every relay in the build's list, at its `/relayer` route. A
+/// relay on this computer is reached over http, any other over https. In
+/// random order, so spends spread over the relayers.
+pub fn candidates(override_url: Option<&str>, relays: &[&str]) -> Vec<String> {
+    use rand::seq::SliceRandom;
+    if let Some(url) = override_url.map(str::trim).filter(|u| !u.is_empty()) {
+        return vec![url.to_string()];
+    }
+    let mut out: Vec<String> = relays
+        .iter()
+        .map(|host| host.trim().trim_end_matches('/'))
+        .filter(|host| !host.is_empty())
+        .map(|host| {
+            let name = host.rsplit_once(':').filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit())).map_or(host, |(n, _)| n);
+            let local = matches!(name, "localhost" | "127.0.0.1" | "[::1]");
+            format!("{}://{host}/relayer", if local { "http" } else { "https" })
+        })
+        .collect();
+    out.shuffle(&mut rand::thread_rng());
+    out
+}
+
+/// The first of `candidates` that serves every one of `contracts` with one
+/// fee pool: its client, account, and what it asks in each. Each that does
+/// not is passed over and said why, so a wallet with none learns what each
+/// answered.
+pub async fn pick(candidates: &[String], contracts: &[&str]) -> Result<(RelayerClient, String, Vec<ServedContract>), String> {
+    let mut why = Vec::new();
+    for url in candidates {
+        match serves_all(url, contracts).await {
+            Ok(found) => return Ok(found),
+            Err(e) => why.push(e),
+        }
+    }
+    if why.is_empty() {
+        return Err("this build lists no relayer".into());
+    }
+    Err(format!("no relayer can take this spend: {}", why.join("; ")))
+}
+
+async fn serves_all(url: &str, contracts: &[&str]) -> Result<(RelayerClient, String, Vec<ServedContract>), String> {
+    accept_url(url)?;
+    let client = RelayerClient::new(url);
+    let info = client.info().await.map_err(|e| format!("{url}: {e}"))?;
+    let mut served = Vec::new();
+    let mut account = String::new();
+    for c in contracts {
+        let (a, s) = accept(url, &info, c, crate::network::built())?;
+        if served.first().is_some_and(|f: &ServedContract| f.fee_pool != s.fee_pool) {
+            return Err(format!("the relayer at {url} asks for fee notes from two pools for one spend"));
+        }
+        account = a;
+        served.push(s);
+    }
     Ok((client, account, served))
 }
 
@@ -361,3 +420,48 @@ mod send {
 
 #[cfg(feature = "wallet")]
 pub use send::RelayedRedeem;
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::*;
+
+    #[test]
+    fn an_override_is_the_only_candidate() {
+        assert_eq!(candidates(Some(" http://127.0.0.1:8740 "), &["relay.example.org"]), vec!["http://127.0.0.1:8740"]);
+        assert_eq!(candidates(Some("  "), &["relay.example.org"]), vec!["https://relay.example.org/relayer"]);
+    }
+
+    #[test]
+    fn each_relay_is_asked_at_its_relayer_route() {
+        let mut got = candidates(None, &["relay.example.org", "127.0.0.1:8000", "localhost:9", "other.example.org:8443", " "]);
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                "http://127.0.0.1:8000/relayer",
+                "http://localhost:9/relayer",
+                "https://other.example.org:8443/relayer",
+                "https://relay.example.org/relayer",
+            ]
+        );
+        for url in &got {
+            assert!(accept_url(url).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_order_is_not_fixed() {
+        let relays: Vec<String> = (0..8).map(|i| format!("r{i}.example.org")).collect();
+        let relays: Vec<&str> = relays.iter().map(String::as_str).collect();
+        let first = candidates(None, &relays);
+        assert!((0..20).any(|_| candidates(None, &relays) != first), "always the same order");
+    }
+
+    #[tokio::test]
+    async fn with_no_relayer_the_wallet_is_told_so() {
+        let e = pick(&[], &["C"]).await.err().unwrap();
+        assert!(e.contains("lists no relayer"), "{e}");
+        let e = pick(&["http://127.0.0.1:1/relayer".into()], &["C"]).await.err().unwrap();
+        assert!(e.starts_with("no relayer can take this spend: http://127.0.0.1:1/relayer"), "{e}");
+    }
+}

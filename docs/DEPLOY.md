@@ -385,7 +385,11 @@ nginx must terminate TLS for the domain and forward two things to
   `extend` only after its on-chain `confirm_link` lands, which can take
   most of a minute; nginx's default 60-second read timeout cuts that off.
 
-Both locations must set `X-Real-IP` from `$remote_addr`. The relay keys its
+If the relay relays private spends, `/relayer` needs a location of its own:
+bodies up to 128 KiB and a read timeout above the relayer's 180 seconds (see
+"Relaying private spends").
+
+Every location must set `X-Real-IP` from `$remote_addr`. The relay keys its
 auth rate limiter and challenge binding on that header, and believes it only
 from a peer in `TUNNLER_TRUSTED_PROXIES` (loopback by default).
 
@@ -423,6 +427,16 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_read_timeout 86400;
         proxy_send_timeout 86400;
+    }
+
+    location /relayer {
+        limit_req zone=proxy_req burst=10 nodelay;
+        client_max_body_size 128k;
+        proxy_pass http://tunnler;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_read_timeout 190;
     }
 
     location / {
@@ -709,6 +723,99 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now kenter-tunnler
 ```
 
+## Relaying private spends
+
+A relay can also relay private-mode spends. A private wallet sends a payment
+or redemption to the relay's `/relayer` route, and the relay submits it from
+an account of its own, so the wallet's account does not appear on the spend.
+Each spend pays the relay one fee note (a small note of the same asset). It is
+off unless you turn it on, and it runs only on a network whose release lists
+private contracts: today, testnet.
+
+**What it changes.** A plain relay holds nothing of value. A relay that
+relays spends holds a second key, the relayer key, and its account holds:
+
+- **XLM**, which pays each spend's transaction fee. Keep a small float and
+  top it up; the relay logs a warning when it runs low.
+- **The fees it collects**, as the fee asset (USDC). Fee notes are paid out
+  whole to the account, so they arrive as an ordinary balance.
+
+Whoever controls the server controls that account. Keep the float small and
+sweep fees out (below). The relayer key is separate from the relay's identity
+key on purpose: losing it costs the account's balance and nothing else.
+
+**What the relay sees.** For each spend: the wallet's IP address, which note
+is spent, and the fee note. Not the wallet's account. Wallets pick a relayer
+at random for each payment, so one relay sees only some of a wallet's spends.
+
+### Turn it on
+
+With `install-relay.sh`, add `RELAYER=1`:
+
+```bash
+RELAYER=1 sh install-relay.sh TAG
+```
+
+With `setup-relay.sh`, the same (`RELAYER=1 ./setup-relay.sh`). By hand, put a
+new secret seed in the environment file and restart:
+
+```bash
+printf 'KENTER_RELAYER_SECRET=%s\n' "$(python3 gen-relay-key.py)" >> /etc/kenter-tunnler/env
+systemctl restart kenter-tunnler
+journalctl -u kenter-tunnler -n 30 -o cat | grep relayer
+```
+
+The log names the relayer's account (`private-spend relayer ON ...
+account=G...`), or says why it did not start (another network's build, no
+private contracts on this network, a bad key). The relay runs on either way.
+
+Then:
+
+1. **Fund the account with XLM.** Send it XLM from any wallet; a new account
+   needs the network's minimum balance plus the fees it will pay.
+2. **Restart once funded.** At start the relayer adds the trustline the fee
+   asset needs, and logs its balances. Without it, fee notes cannot be paid
+   to the account and every relayed payment is refused.
+3. **Check it answers:** `curl https://relay.example.org/relayer` returns the
+   network, the contracts it relays for and its account.
+
+Wallets use any relay in their release's list that answers on `/relayer`. A
+relay that is not listed is not asked.
+
+### Sweep fees to a cold account
+
+Set both, in the environment file or as `RELAYER_COLD` and
+`RELAYER_SWEEP_ABOVE` to `install-relay.sh`:
+
+```bash
+KENTER_RELAYER_COLD=G...            # an account you hold elsewhere
+KENTER_RELAYER_SWEEP_ABOVE=5        # in the fee asset's units
+```
+
+Once the fee balance passes the threshold, the relayer pays the whole of it
+to the cold account. It looks after every relayed spend and once an hour.
+XLM is never swept; it pays the fees.
+
+- The cold account must exist and already hold a trustline for the fee asset.
+  If it does not, the relay logs why at start and does not sweep.
+- Not an exchange deposit address: those need a memo, and the sweep sends
+  none.
+- The sweep is a public payment. It links the relayer's account to the cold
+  account on the ledger; use one you do not mind being tied to running a relay.
+
+### Limits
+
+The relay allows each client IP 30 relayed spends per 10 minutes, then turns
+it away for 10 minutes, and at most 8 spends in flight at once. nginx gives
+`/relayer` its own location: bodies up to 128 KiB (a payment carries two
+proofs) and a 190-second read timeout, above the relayer's own 180 seconds.
+Both install scripts and `config/nginx-kenter-tunnler.conf` include it.
+
+### Turn it off
+
+Delete the `KENTER_RELAYER_*` lines from `/etc/kenter-tunnler/env` and
+restart. Sweep or move the account's balance first.
+
 ## Troubleshooting the relay
 
 **The service will not start.** `journalctl -u kenter-tunnler -n 50`.
@@ -777,6 +884,15 @@ TUNNLER_SERVER_SECRET=<S...> TUNNLER_HOST=127.0.0.1 TUNNLER_PORT=8000 cargo run 
 nodes through a local relay, because it is not on the build's relay list.
 `kenter print-net --relay <host> --insecure` and the system test can. See
 [A local network](/runbook/local-network).
+
+To relay private spends locally, add a relayer key; a wallet reaches it with
+`KENTER_RELAYER=http://127.0.0.1:8000/relayer` (a local relay is not on the
+build's list, so the wallet does not find it on its own):
+
+```bash
+KENTER_RELAYER_SECRET=<S...> TUNNLER_SERVER_SECRET=<S...> TUNNLER_HOST=127.0.0.1 \
+    TUNNLER_PORT=8000 cargo run -p kenter-tunnler
+```
 
 An end-to-end test of the plaintext path is in
 `crates/kenter-tunnler/src/local_tunnel_test.rs`

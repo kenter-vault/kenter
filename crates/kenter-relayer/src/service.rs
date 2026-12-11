@@ -45,8 +45,9 @@ pub const REQUEST_LIMIT: Duration = Duration::from_secs(180);
 /// a send; past this the relayer answers "busy" at once rather than queue.
 pub const IN_FLIGHT: usize = 8;
 
-/// The largest request body: a payment carries two proofs.
-pub const MAX_BODY: usize = 256 * 1024;
+/// The largest request body. A payment carries two proofs of 14,592 bytes,
+/// sent as hex: about 60 KB. The relay's nginx allows `/relayer` the same.
+pub const MAX_BODY: usize = 128 * 1024;
 
 /// How often the balance is looked at without a spend to prompt it.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(3600);
@@ -237,6 +238,7 @@ impl Service {
     /// sweep. Nothing here stops the relayer: a cold address that cannot be
     /// paid turns sweeping off, with the reason logged.
     pub async fn start(&self) {
+        self.trust_fee_assets().await;
         self.report_balances().await;
         if let Some(s) = &self.asked_sweep {
             match self.cold_can_be_paid(&s.cold).await {
@@ -276,6 +278,36 @@ impl Service {
             }
             Ok(None) => warn!(account = %self.account, "relayer: the account does not exist yet; fund it with XLM"),
             Err(e) => warn!("relayer: cannot read balances: {e}"),
+        }
+    }
+
+    /// Adds the trustline for each fee asset the account lacks: fee notes
+    /// are redeemed to the account, which cannot be paid an asset it does not
+    /// trust. Needs the account funded with XLM; until then it is logged and
+    /// tried again at the next start.
+    async fn trust_fee_assets(&self) {
+        let held = match self.ledger.rpc().get_holdings(&self.account).await {
+            Ok(Some(h)) => h,
+            Ok(None) => return,
+            Err(e) => {
+                warn!("relayer: cannot read the account to check its trustlines: {e}");
+                return;
+            }
+        };
+        for f in self.fee_assets() {
+            if held.assets.iter().any(|(c, i, _)| c == f.code && i == f.issuer) {
+                continue;
+            }
+            let added = async {
+                let mut b = self.ledger.builder()?;
+                let _one_at_a_time = self.ledger.sending.lock().await;
+                b.change_trust(f.code, f.issuer, i64::MAX).await.map_err(|e| e.to_string())
+            }
+            .await;
+            match added {
+                Ok(tx) => info!(code = f.code, issuer = f.issuer, %tx, "relayer: added the fee asset's trustline"),
+                Err(e) => warn!(code = f.code, "relayer: could not add the fee asset's trustline: {e}"),
+            }
         }
     }
 

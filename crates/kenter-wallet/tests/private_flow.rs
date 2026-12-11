@@ -1194,6 +1194,100 @@ fn a_relayed_payment_spends_a_fee_note_to_the_relayer() {
     assert_eq!(b.note(&wanted.id()).state, NoteState::Held);
 }
 
+/// A relayer that redeems the fee note and then fails to send the payment,
+/// as when its send is refused or its RPC drops after the fee lands.
+struct FeeThenFail {
+    fee: Chain,
+}
+
+impl RelaySend for FeeThenFail {
+    fn validity_seconds(&self) -> u64 {
+        120
+    }
+    async fn pay_with_fee(
+        &mut self,
+        _contract: &str,
+        _pay: &Proved,
+        _successor: &[u8; 32],
+        _fee_contract: &str,
+        fee: &Proved,
+    ) -> Result<()> {
+        let relayer = Address::Account([0x77; 32]);
+        self.fee.redeem(&fee.root, &fee.nullifier, &relayer, 10_000, &relayer, &fee.proof).await?;
+        Err(kenter_wallet::WalletError::Chain("the relayer took the fee note, then: the send failed".into()))
+    }
+}
+
+/// The fee note lands and the payment does not. The fee note is lost to the
+/// relayer, and the next sync says so. The note being paid stays marked as
+/// being paid until its window ends, as with any payment whose answer is
+/// lost. Then it is cleared and paid again with a new fee note, and the
+/// recipient gets it.
+#[test]
+fn a_fee_that_lands_before_a_failed_payment_costs_only_the_fee_note() {
+    let (chain, fee_chain) = (world(), world());
+    let mut a = Wallet::new("fee-then-fail-a", 1, &chain);
+    let mut b = Wallet::new("fee-then-fail-b", 2, &chain);
+    let note = a.deposit(NoteScheme::Spend).unwrap();
+    let relayer = Address::Account([0x77; 32]);
+    let fee_state = run(fee_chain.tree_state(FEE_CONTRACT)).unwrap();
+    let fee_target = Target::new("testnet", FEE_CONTRACT, [0x5c; 32], &fee_state);
+    let mut fee_cache = TreeCache::new(FEE_CONTRACT, 32);
+    run(private_tree::sync(&fee_chain, &mut fee_cache)).unwrap();
+    let mut fee_notes = Vec::new();
+    for _ in 0..2 {
+        let mut send = fee_chain.clone();
+        fee_notes.push(
+            run(deposit(&mut a.store, &mut a.vault, PASS, &a.secret, &mut send, &fee_cache, &fee_target, NoteScheme::Spend, 1))
+                .unwrap()
+                .id(),
+        );
+        run(private_tree::sync(&fee_chain, &mut fee_cache)).unwrap();
+    }
+
+    let wanted = b.receive();
+    a.sync();
+    let now = a.now.get();
+    let mut failing = FeeThenFail { fee: fee_chain.clone() };
+    let e = run(pay_relayed(
+        &mut a.store, &mut a.vault, PASS, &PassThrough, &mut failing, &a.cache, &a.target, &fee_cache, &fee_target,
+        &relayer, &note.id(), &Request::of(&wanted), &move || now,
+    ))
+    .unwrap_err();
+    assert!(e.to_string().contains("took the fee note"), "{e}");
+
+    // The fee note is spent on the ledger, and the next sync records it.
+    run(private_tree::sync(&fee_chain, &mut fee_cache)).unwrap();
+    run(refresh(&mut a.store, &fee_cache, &fee_target)).unwrap();
+    let spent: Vec<_> = fee_notes.iter().filter(|id| a.note(id).state == NoteState::Spent).collect();
+    assert_eq!(spent.len(), 1, "exactly the one fee note sent");
+    // The payment is outstanding until its window ends; no second payment.
+    assert!(matches!(a.status(&note.id()), Some(PaymentStatus::Pending { .. })));
+    assert!(a.clear(&note.id()).is_err(), "not cleared while it could still land");
+    let mut relay = Relay { pay: chain.clone(), fee: fee_chain.clone() };
+    let again = run(pay_relayed(
+        &mut a.store, &mut a.vault, PASS, &PassThrough, &mut relay, &a.cache, &a.target, &fee_cache, &fee_target,
+        &relayer, &note.id(), &Request::of(&wanted), &move || now,
+    ));
+    assert!(again.is_err(), "a payment already started is not started twice");
+
+    // Its window over, it is cleared and paid again with the other fee note.
+    a.wait_out_the_window();
+    assert_eq!(a.status(&note.id()), Some(PaymentStatus::Expired));
+    a.clear(&note.id()).unwrap();
+    a.sync();
+    let later = a.now.get();
+    run(pay_relayed(
+        &mut a.store, &mut a.vault, PASS, &PassThrough, &mut relay, &a.cache, &a.target, &fee_cache, &fee_target,
+        &relayer, &note.id(), &Request::of(&wanted), &move || later,
+    ))
+    .unwrap();
+    assert!(fee_notes.iter().all(|id| a.note(id).state == NoteState::Spent), "both fee notes are gone");
+    assert_eq!(a.note(&note.id()).state, NoteState::Spent);
+    b.sync();
+    assert_eq!(b.note(&wanted.id()).state, NoteState::Held);
+}
+
 /// A vault that answers for bearer keys and signs, but refuses to give a
 /// spend note's public key: the way a card should be used, since each such
 /// key costs it half a second. Counts how often the account is read.

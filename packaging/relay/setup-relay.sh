@@ -5,6 +5,9 @@
 # Linux binary), kenter-tunnler.service and gen-relay-key.py.
 #
 #   DOMAIN=relay.example.org ROSTER=C... ./setup-relay.sh
+#
+# RELAYER=1 also relays private spends: it adds a relayer key, once, to the
+# env file (docs/DEPLOY.md, "Relaying private spends").
 set -euo pipefail
 : "${DOMAIN:?set DOMAIN}"
 : "${ROSTER:?set ROSTER (the roster contract id)}"
@@ -25,6 +28,10 @@ if [ ! -f "$ENV" ]; then
 else
     # Keep the key; refresh the rest.
     sed -i -E "s/^TUNNLER_DOMAIN=.*/TUNNLER_DOMAIN=$DOMAIN/; s/^ROSTER_CONTRACT_ID=.*/ROSTER_CONTRACT_ID=$ROSTER/; s/^TUNNLER_PORT=.*/TUNNLER_PORT=$PORT/" "$ENV"
+fi
+if [ "${RELAYER:-}" = 1 ] && ! grep -q '^KENTER_RELAYER_SECRET=' "$ENV"; then
+    printf 'KENTER_RELAYER_SECRET=%s\n' "$(python3 gen-relay-key.py)" >> "$ENV"
+    echo "generated a relayer key in $ENV; fund the account the relay logs at start"
 fi
 chown root:root "$ENV"; chmod 0600 "$ENV"   # systemd reads it as root
 

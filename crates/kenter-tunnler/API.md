@@ -17,6 +17,8 @@ Routes are declared in `server::build_router`.
 | `GET` | `/connect` | WS upgrade | Opens an authenticated tunnel session (see lifecycle). |
 | `GET` | `/health` | `health_handler` | JSON `{status, version, connections, roster_gating}`. |
 | `POST` | `/proxy/{stellar_address}/{*path}` | `proxy_handler` | Forwards to the connected node and returns its response, for a path in `config::PROXY_PATHS` only (`/kenter/health`, `/kenter/extend`). Body limit `MAX_PROXY_BODY` (64 KiB). |
+| `GET` | `/relayer` | `kenter_relayer::service` | Only with a relayer key. What it relays and charges (`Info`). |
+| `POST` | `/relayer/pay`, `/relayer/redeem` | `kenter_relayer::service` | Only with a relayer key. One relayed spend. Body limit 128 KiB; `RELAYER_LIMIT_MAX` (30) per client IP per `RELAYER_LIMIT_WINDOW` (600 s), then `429` for `RELAYER_LIMIT_BLOCK` (600 s); `503` past 8 in flight; given up after 180 s. Refusals carry an `Outcome` with `error`. |
 
 **`/proxy` status codes:** `404` a path not in `PROXY_PATHS`; `405` a method
 other than `POST`; `413` a body over `MAX_PROXY_BODY`; `400` invalid Stellar
@@ -92,6 +94,16 @@ Loaded by `AppConfig::from_env`.
 | `SOROBAN_RPC_URL` | testnet: `https://soroban-testnet.stellar.org`; `mainnet` feature: `https://rpc.ankr.com/stellar_soroban` | RPC endpoint for roster checks. |
 | `SOROBAN_NETWORK_PASSPHRASE` | the build's network passphrase | Network passphrase. |
 | `TUNNLER_ROSTER_CACHE_TTL` | `300` | Roster membership cache TTL (s). |
+
+The private-spend relayer, mounted at `/relayer` when its key is set
+(`kenter_relayer::service::from_env`):
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `KENTER_RELAYER_SECRET` | *(unset → no relayer)* | The relayer's Stellar secret (`S…`). A key of its own, never `TUNNLER_SERVER_SECRET`: its account pays the XLM fee of each relayed spend and collects fee notes. |
+| `KENTER_RELAYER_RPC` | the build's RPC | Soroban RPC the relayer simulates and sends through. |
+| `KENTER_RELAYER_COLD` | *(unset)* | With `_SWEEP_ABOVE`: a `G…` account collected fees are swept to. It must hold the fee asset's trustline. |
+| `KENTER_RELAYER_SWEEP_ABOVE` | *(unset)* | With `_COLD`: the fee asset balance, in its units (`5`, `2.5`), past which the whole balance is swept. |
 
 ## Types
 
