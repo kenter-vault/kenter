@@ -367,12 +367,29 @@ pub async fn local(store: &FileStore) -> Option<WalletView> {
     Some(v)
 }
 
-/// Sync every listed contract, correct the records, then count.
+/// How old a copy of a contract's tree may be and still be used without
+/// reading the ledger. Longer than the longest wait between the
+/// application's own readings ([`next_reading`]), so that while it runs a
+/// spend never has to read first: a reading just before or after a spend
+/// would show the endpoint whose spend it was.
+pub const RECENT: Option<std::time::Duration> = Some(std::time::Duration::from_secs(600));
+
+/// How long to wait before the next reading of the ledger: two to five
+/// minutes, at random, so readings keep no rhythm and follow no action.
+pub fn next_reading() -> std::time::Duration {
+    use rand::Rng;
+    std::time::Duration::from_secs(rand::thread_rng().gen_range(120..=300))
+}
+
+/// A copy of every listed contract, the records corrected, then the count.
+///
+/// With `read_now` every contract is read from the ledger; without, a copy
+/// read recently is used as it is ([`RECENT`]).
 ///
 /// A contract that cannot be reached leaves its records as they were and
 /// the view says so; one whose answers fail a check is not used at all.
 /// Either way the other contracts are still synced.
-pub async fn load(dir: &std::path::Path, net: Network, creds: StoreCredentials) -> WalletView {
+pub async fn load(dir: &std::path::Path, net: Network, creds: StoreCredentials, read_now: bool) -> WalletView {
     let unavailable = |e: WalletError| WalletView {
         empty_hint: format!("{e}"),
         private: true,
@@ -386,7 +403,7 @@ pub async fn load(dir: &std::path::Path, net: Network, creds: StoreCredentials) 
     let list = shown_entries();
     let mut checked = Checked::Synced;
     for e in &list {
-        if let Err(problem) = sync_one(&mut store, dir, net, e).await {
+        if let Err(problem) = sync_one(&mut store, dir, net, e, read_now).await {
             // A refusal outranks being offline: it is about what the ledger
             // said, not whether it answered.
             checked = match (problem, checked) {
@@ -407,20 +424,34 @@ pub async fn load(dir: &std::path::Path, net: Network, creds: StoreCredentials) 
 }
 
 /// One contract: the tree, then the records.
-async fn sync_one(store: &mut FileStore, dir: &std::path::Path, net: Network, e: &PrivateEntry) -> Result<(), Checked> {
+async fn sync_one(
+    store: &mut FileStore,
+    dir: &std::path::Path,
+    net: Network,
+    e: &PrivateEntry,
+    read_now: bool,
+) -> Result<(), Checked> {
     let value = fmt_value(e.denomination, e);
     // Only reads: the source account is never used to send.
     let client = PrivateClient::new(TxBuilder::new(net.rpc_client(), StellarKeypair::random()), e.contract);
     let expected = Expected { asset: e.asset, denomination: e.denomination as i128, verifier: e.verifier };
-    let synced = private_files::synced_tree(&client, dir, e.contract, Some(expected))
+    let recent = if read_now { None } else { RECENT };
+    let copy = private_files::tree_for_use(&client, dir, e.contract, Some(expected), recent)
         .await
         .map_err(|err| match err {
             WalletError::TreeSync(why) => Checked::Refused(format!("the {value} contract's answers do not add up: {why}")),
             other => Checked::Offline(format!("the {value} notes could not be checked: {other}")),
         })?;
     let bytes = Target::contract_bytes(e.contract).map_err(|err| Checked::Refused(err.to_string()))?;
-    let target = Target::new(net.name, e.contract, bytes, &synced.state);
-    notes::refresh(store, &synced.cache, &target)
+    // From the build's entry, as every other record of these notes is.
+    let target = Target {
+        network: net.name.to_string(),
+        contract: e.contract.to_string(),
+        contract_bytes: bytes,
+        asset: e.asset.to_string(),
+        denomination: e.denomination as i128,
+    };
+    private_files::refresh_from(store, &copy, &target)
         .await
         .map_err(|err| Checked::Offline(format!("the {value} notes could not be updated: {err}")))?;
     Ok(())

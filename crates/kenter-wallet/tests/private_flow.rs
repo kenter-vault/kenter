@@ -539,6 +539,57 @@ fn a_contract_that_is_not_what_the_build_lists_is_not_synced() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A copy read recently is used without asking the ledger, and the records
+/// are not corrected from a copy older than the wallet's own last send: it
+/// would not show that send, and the note just deposited would go back to
+/// waiting.
+#[test]
+fn a_recent_copy_is_used_unread_and_never_undoes_the_wallets_own_send() {
+    use kenter_wallet::private_files::{mark_sent, refresh_from, tree_for_use};
+    use std::time::Duration;
+    let chain = world();
+    let mut a = Wallet::new("recent-a", 1, &chain);
+    let dir = std::env::temp_dir().join(format!("kenter-recent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let recent = Some(Duration::from_secs(600));
+
+    // Nothing on disk: the first use reads the ledger.
+    let first = run(tree_for_use(&chain, &dir, CONTRACT, None, recent)).unwrap();
+    assert!(first.current && first.cache.leaves().is_empty());
+
+    // A deposit, then the copy from before it. No endpoint is asked: the
+    // next call to one would fail.
+    let note = a.deposit(NoteScheme::Spend).unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    mark_sent(&dir, CONTRACT);
+    chain.0.borrow_mut().refuse = true;
+    let old = run(tree_for_use(&chain, &dir, CONTRACT, None, recent)).unwrap();
+    assert!(chain.0.borrow().refuse, "the ledger was not asked");
+    assert!(!old.current && old.cache.leaves().is_empty());
+    assert_eq!(run(refresh_from(&mut a.store, &old, &a.target)).unwrap(), Refreshed::default());
+    assert_eq!(a.note(&note.id()).state, NoteState::Held);
+    // The same copy through the plain refresh is what must not happen.
+    chain.0.borrow_mut().refuse = false;
+
+    // A reading after the send is current, and shows the note.
+    std::thread::sleep(Duration::from_millis(5));
+    let read = run(tree_for_use(&chain, &dir, CONTRACT, None, None)).unwrap();
+    assert!(read.current);
+    assert_eq!(run(refresh_from(&mut a.store, &read, &a.target)).unwrap(), Refreshed::default());
+    assert_eq!((a.note(&note.id()).state, read.cache.leaves().len()), (NoteState::Held, 1));
+    // And that reading, used again as a recent copy, is still current.
+    chain.0.borrow_mut().refuse = true;
+    assert!(run(tree_for_use(&chain, &dir, CONTRACT, None, recent)).unwrap().current);
+    chain.0.borrow_mut().refuse = false;
+
+    // A copy older than allowed is read again.
+    std::thread::sleep(Duration::from_millis(5));
+    chain.0.borrow_mut().leaves.push(Field::from_u128(77));
+    let again = run(tree_for_use(&chain, &dir, CONTRACT, None, Some(Duration::from_millis(1)))).unwrap();
+    assert_eq!(again.cache.leaves().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_request_is_paid_once_and_in_its_own_contract() {
     let chain = world();

@@ -64,7 +64,12 @@ fn amt(stroops: u64) -> String {
 ///
 /// Each call owns its own runtime: this runs at most once every few seconds on
 /// a user's keypress, so a persistent runtime would be ceremony for no gain.
-fn load_view(creds: Option<StoreCredentials>) -> WalletView {
+///
+/// `read_now` makes a private wallet read every contract from the ledger;
+/// without it, copies read recently are used as they are. Only the
+/// holder's own request and the wallet's own clock read now, so that no
+/// reading follows a spend (`private_wallet::RECENT`).
+fn load_view(creds: Option<StoreCredentials>, read_now: bool) -> WalletView {
     let Some(dir) = default_wallet_dir() else {
         return WalletView::empty("set KENTER_WALLET_DIR or pass a wallet directory");
     };
@@ -84,7 +89,7 @@ fn load_view(creds: Option<StoreCredentials>) -> WalletView {
             None => false,
         };
         match creds {
-            Some(c) if private => kenter_ui::private_wallet::load(&dir, Network::current(), c).await,
+            Some(c) if private => kenter_ui::private_wallet::load(&dir, Network::current(), c, read_now).await,
             creds => load(&dir, Network::current(), creds).await,
         }
     })
@@ -927,6 +932,10 @@ struct App {
     /// whenever a private billfold says one is due, at most once a minute,
     /// so one that failed offline is tried again and never in a loop.
     private_scanning: bool,
+    /// The next refresh reads a private wallet's contracts from the ledger.
+    read_now: bool,
+    /// Stops the private wallet's own clock of readings, once one runs.
+    private_clock: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     private_scan_ended: Option<std::time::Instant>,
     /// What that look found, said on the next billfold and then dropped.
     private_recovered: Option<Result<String, String>>,
@@ -1017,6 +1026,8 @@ impl App {
             private_redeem_fee: None,
             private_recover_pending: false,
             private_scanning: false,
+            read_now: false,
+            private_clock: None,
             private_scan_ended: None,
             private_recovered: None,
             reply: None,
@@ -1868,7 +1879,7 @@ impl App {
                 let _ = proxy.send_event(UiEvent::Pay(PayState::Failed { message }));
                 return;
             }
-            let _ = proxy.send_event(UiEvent::Wallet(load_view(Some(creds2))));
+            let _ = proxy.send_event(UiEvent::Wallet(load_view(Some(creds2), false)));
         });
     }
 
@@ -1997,6 +2008,39 @@ impl App {
         self.entry = Zeroizing::new(String::new());
     }
 
+    /// Starts the private wallet's own clock, once: it reads the contracts
+    /// from the ledger at random intervals for as long as the wallet is
+    /// open, whatever the holder is doing. Nothing else reads them unless
+    /// the holder asks, so a reading says nothing about when a note was
+    /// spent.
+    fn start_private_clock(&mut self) {
+        let Some(creds) = self.creds.clone() else { return };
+        if self.private_clock.is_some() {
+            return;
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.private_clock = Some(stop.clone());
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || loop {
+            let until = std::time::Instant::now() + kenter_ui::private_wallet::next_reading();
+            while std::time::Instant::now() < until {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            if proxy.send_event(UiEvent::Wallet(load_view(Some(creds.clone()), true))).is_err() {
+                return;
+            }
+        });
+    }
+
+    fn stop_private_clock(&mut self) {
+        if let Some(stop) = self.private_clock.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Kick off a wallet read on a worker thread.
     fn refresh(&mut self) {
         if self.loading {
@@ -2006,9 +2050,10 @@ impl App {
         let proxy = self.proxy.clone();
         let creds = self.creds.clone();
         let working = self.working_copy_inputs();
+        let read_now = std::mem::take(&mut self.read_now);
         std::thread::spawn(move || {
             // If the loop has already exited the send fails; nothing to do.
-            let _ = proxy.send_event(UiEvent::Wallet(load_view(creds.clone())));
+            let _ = proxy.send_event(UiEvent::Wallet(load_view(creds.clone(), read_now)));
             // After the view, never before: the holder waits on the
             // billfold, and rewriting a spare copy is not worth a frame of
             // it. `refresh` runs after everything that changes the store,
@@ -4611,6 +4656,7 @@ impl App {
         self.entry = Zeroizing::new(String::new());
         self.session = None;
         self.creds = None;
+        self.stop_private_clock();
         self.account_cred = None;
         self.account_address = None;
         self.show(Screen::Setup(SetupView {
@@ -5147,6 +5193,9 @@ impl ApplicationHandler<UiEvent> for App {
                                 .into()
                         });
                     }
+                }
+                if view.private {
+                    self.start_private_clock();
                 }
                 self.loading = false;
                 self.wallet = view.clone();
@@ -5845,7 +5894,11 @@ impl ApplicationHandler<UiEvent> for App {
                     return;
                 }
                 match logical_key.as_ref() {
-                    Key::Character("r") | Key::Character("R") => self.refresh(),
+                    Key::Character("r") | Key::Character("R") => {
+                        // The holder asked to look: read the ledger now.
+                        self.read_now = true;
+                        self.refresh();
+                    }
                     Key::Named(NamedKey::Escape) => match self.screen {
                         Screen::Wallet(_) => event_loop.exit(),
                         // Reachable only while an unlock is running, since

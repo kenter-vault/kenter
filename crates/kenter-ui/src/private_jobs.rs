@@ -119,6 +119,7 @@ pub async fn deposit_job(
             unix_now(),
         )
         .await;
+        private_files::mark_sent(&dir, entry.contract);
         match sent {
             Ok(_) => landed += 1,
             Err(e) => return fail(landed, e.to_string()),
@@ -186,7 +187,7 @@ pub async fn make_request(
     let mut w = open(creds, &session)?;
     // Synced first: a new note must not be one already in a tree.
     let dir = kenter_ui::wallet::default_wallet_dir().ok_or("set KENTER_WALLET_DIR")?;
-    let synced = sync_all(&mut w.store, &dir).await?;
+    let synced = sync_all(&mut w.store, &dir, private_wallet::RECENT).await?;
     let mut made = Vec::new();
     let mut asked = Vec::new();
     for entry in &pieces {
@@ -244,14 +245,15 @@ pub fn watch_request(
                     entry.contract,
                 );
                 let expected = Expected { asset: entry.asset, denomination: entry.denomination as i128, verifier: entry.verifier };
-                let synced = private_files::synced_tree(&client, &dir, entry.contract, Some(expected))
+                // Watching is asking: each look reads the ledger.
+                let copy = private_files::tree_for_use(&client, &dir, entry.contract, Some(expected), None)
                     .await
                     .map_err(|e| e.to_string())?;
                 let target = target_of(entry)?;
-                notes::refresh(&mut store, &synced.cache, &target).await.map_err(|e| e.to_string())?;
+                private_files::refresh_from(&mut store, &copy, &target).await.map_err(|e| e.to_string())?;
                 paid += asked
                     .iter()
-                    .filter(|(e, c)| e.contract == entry.contract && notes::position_in(&synced.cache, c).is_some())
+                    .filter(|(e, c)| e.contract == entry.contract && notes::position_in(&copy.cache, c).is_some())
                     .count() as u32;
             }
             Ok::<u32, String>(paid)
@@ -323,11 +325,11 @@ pub async fn check_request(creds: kenter_wallet::StoreCredentials, text: &str) -
             e.contract,
         );
         let expected = Expected { asset: e.asset, denomination: e.denomination as i128, verifier: e.verifier };
-        let synced = private_files::synced_tree(&client, &dir, e.contract, Some(expected))
+        let copy = private_files::tree_for_use(&client, &dir, e.contract, Some(expected), private_wallet::RECENT)
             .await
             .map_err(|err| err.to_string())?;
-        notes::refresh(&mut store, &synced.cache, &target_of(e)?).await.map_err(|err| err.to_string())?;
-        caches.push((e.contract.to_string(), synced.cache));
+        private_files::refresh_from(&mut store, &copy, &target_of(e)?).await.map_err(|err| err.to_string())?;
+        caches.push((e.contract.to_string(), copy.cache));
     }
     let held = notes::PrivateStore::notes(&store).await.map_err(|e| e.to_string())?;
     let held: Vec<_> = held.into_iter().filter(|n| n.target.network == net.name).collect();
@@ -393,8 +395,9 @@ pub async fn check_request(creds: kenter_wallet::StoreCredentials, text: &str) -
 /// here, then sent from the wallet's own account. A note is marked as
 /// being paid before its payment is sent, so a payment whose answer is lost
 /// is never paid twice.
-/// A relayer ready to take payments: its client and account, and a synced
-/// copy of the fee pool its fee notes come from.
+/// What paying through relayers needs: a copy of the fee pool the fee
+/// notes come from, and the relayer for the note being paid, its client and
+/// account. A relayer is picked again for every note.
 struct Relayed {
     client: kenter_client::relayer::RelayerClient,
     account: kenter_note::Address,
@@ -402,8 +405,9 @@ struct Relayed {
     fee_cache: kenter_wallet::private_tree::TreeCache,
 }
 
-/// Checks the relayer serves every contract the payment uses with one fee
-/// pool, syncs that pool, and that enough fee notes are held for `pay`.
+/// Checks a relayer serves every contract the payment uses with one fee
+/// pool, takes a copy of that pool, and checks that enough fee notes are
+/// held for `pay`.
 async fn relayed_fees(
     store: &mut kenter_wallet::FileStore,
     dir: &std::path::Path,
@@ -411,8 +415,8 @@ async fn relayed_fees(
     request: &notes::PaymentRequest,
     pay: &[(usize, String)],
 ) -> Result<Relayed, String> {
-    // One relayer for the whole payment: its fee notes go to it, so the
-    // payments must too.
+    // Found before anything is proved, so a payment no relayer can take
+    // fails at once. Each note then goes to a relayer picked for it.
     let contracts: Vec<&str> = pay.iter().map(|(i, _)| request.notes[*i].contract.as_str()).collect();
     if contracts.is_empty() {
         return Err("nothing to pay".into());
@@ -428,9 +432,11 @@ async fn relayed_fees(
         entry.contract,
     );
     let expected = Expected { asset: entry.asset, denomination: entry.denomination as i128, verifier: entry.verifier };
-    let synced = private_files::synced_tree(&reader, dir, entry.contract, Some(expected)).await.map_err(|e| e.to_string())?;
+    let synced = private_files::tree_for_use(&reader, dir, entry.contract, Some(expected), private_wallet::RECENT)
+        .await
+        .map_err(|e| e.to_string())?;
     let fee_target = target_of(&entry)?;
-    notes::refresh(store, &synced.cache, &fee_target).await.map_err(|e| e.to_string())?;
+    private_files::refresh_from(store, &synced, &fee_target).await.map_err(|e| e.to_string())?;
     let held = notes::PrivateStore::notes(store).await.map_err(|e| e.to_string())?;
     let fees = held
         .iter()
@@ -508,14 +514,32 @@ pub async fn pay_request(
         step(format!("note {} of {total}: reading its contract", k + 1));
         let mut client = PrivateClient::new(TxBuilder::new(net.rpc_client(), submitter.clone()), entry.contract);
         let expected = Expected { asset: entry.asset, denomination: entry.denomination as i128, verifier: entry.verifier };
-        let synced = match private_files::synced_tree(&client, &dir, entry.contract, Some(expected)).await {
-            Ok(s) => s,
-            Err(e) => return fail(paid, e.to_string()),
-        };
+        let synced =
+            match private_files::tree_for_use(&client, &dir, entry.contract, Some(expected), private_wallet::RECENT).await {
+                Ok(s) => s,
+                Err(e) => return fail(paid, e.to_string()),
+            };
         let target = match target_of(&entry) {
             Ok(t) => t,
             Err(e) => return fail(paid, e),
         };
+        // A relayer for this note alone. A fee note names the relayer it
+        // pays, so the choice comes before the proof.
+        if let Some(r) = relay.as_mut() {
+            step(format!("note {} of {total}: finding a relayer", k + 1));
+            let found = match kenter_client::relayer::pick(&relayers, &[entry.contract]).await {
+                Ok(found) => found,
+                Err(e) => return fail(paid, e),
+            };
+            if found.2[0].fee_pool != r.fee_target.contract {
+                return fail(paid, "the relayer for this note takes fee notes from another pool".into());
+            }
+            r.account = match notes::recipient(&found.1) {
+                Ok(a) => a,
+                Err(e) => return fail(paid, e.to_string()),
+            };
+            r.client = found.0;
+        }
         step(format!("note {} of {total}: proving, then sending", k + 1));
         let sent = match relay.as_mut() {
             Some(r) => {
@@ -551,6 +575,10 @@ pub async fn pay_request(
             .await
             .map(|_| ()),
         };
+        private_files::mark_sent(&dir, entry.contract);
+        if let Some(r) = &relay {
+            private_files::mark_sent(&dir, &r.fee_target.contract);
+        }
         if let Err(e) = sent {
             // Marked as being paid means it may have been sent: the next
             // check shows it in flight rather than paying it again.
@@ -575,11 +603,13 @@ pub async fn pay_request(
     }
 }
 
-/// Syncs every listed contract and corrects the wallet's records from them.
-/// Returns the records and each contract's checked copy.
+/// A copy of every listed contract's tree, with the wallet's records
+/// corrected from each. With `recent`, a copy read from the ledger no longer
+/// ago than that is used as it is; with none, every contract is read now.
 async fn sync_all(
     store: &mut kenter_wallet::FileStore,
     dir: &std::path::Path,
+    recent: Option<std::time::Duration>,
 ) -> Result<Vec<(PrivateEntry, kenter_wallet::private_tree::TreeCache)>, String> {
     let net = Network::current();
     let mut out = Vec::new();
@@ -589,11 +619,11 @@ async fn sync_all(
             e.contract,
         );
         let expected = Expected { asset: e.asset, denomination: e.denomination as i128, verifier: e.verifier };
-        let synced = private_files::synced_tree(&client, dir, e.contract, Some(expected))
+        let copy = private_files::tree_for_use(&client, dir, e.contract, Some(expected), recent)
             .await
             .map_err(|err| err.to_string())?;
-        notes::refresh(store, &synced.cache, &target_of(&e)?).await.map_err(|err| err.to_string())?;
-        out.push((e, synced.cache));
+        private_files::refresh_from(store, &copy, &target_of(&e)?).await.map_err(|err| err.to_string())?;
+        out.push((e, copy.cache));
     }
     Ok(out)
 }
@@ -611,7 +641,7 @@ pub async fn pick_for(creds: kenter_wallet::StoreCredentials, typed: &str) -> Re
         .map(|p| p.iter().map(|e| e.denomination).sum::<u64>())?;
     let dir = kenter_ui::wallet::default_wallet_dir().ok_or("set KENTER_WALLET_DIR")?;
     let mut store = kenter_wallet::FileStore::open(&dir, creds).map_err(|e| e.to_string())?;
-    sync_all(&mut store, &dir).await?;
+    sync_all(&mut store, &dir, private_wallet::RECENT).await?;
     let net = Network::current();
     let held: Vec<_> = notes::PrivateStore::notes(&store)
         .await
@@ -669,7 +699,7 @@ pub async fn redeem_notes(
         Ok(p) => p,
         Err(e) => return fail(0, e.to_string()),
     };
-    let caches = match sync_all(&mut w.store, &dir).await {
+    let caches = match sync_all(&mut w.store, &dir, private_wallet::RECENT).await {
         Ok(c) => c,
         Err(e) => return fail(0, e),
     };
@@ -733,6 +763,7 @@ pub async fn redeem_notes(
                 .map(|()| entry.denomination)
             }
         };
+        private_files::mark_sent(&dir, entry.contract);
         let received = match sent {
             Ok(v) => v,
             Err(e) => return fail(redeemed, format!("{e}. The next look at the billfold shows whether it was spent.")),
@@ -755,7 +786,7 @@ pub async fn redeem_notes(
 pub async fn recover(creds: kenter_wallet::StoreCredentials, session: SessionCreds) -> Result<String, String> {
     let mut w = open(creds, &session)?;
     let dir = kenter_ui::wallet::default_wallet_dir().ok_or("set KENTER_WALLET_DIR")?;
-    let synced = sync_all(&mut w.store, &dir).await?;
+    let synced = sync_all(&mut w.store, &dir, None).await?;
     let targets: Vec<Target> = synced.iter().map(|(e, _)| target_of(e)).collect::<Result<_, _>>()?;
     let contracts: Vec<(&Target, &kenter_wallet::private_tree::TreeCache)> =
         targets.iter().zip(synced.iter().map(|(_, c)| c)).collect();

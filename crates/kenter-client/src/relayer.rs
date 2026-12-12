@@ -133,14 +133,12 @@ pub async fn serving(url: &str, contract: &str) -> Result<(RelayerClient, String
 
 /// Where a wallet looks for relayers: `override_url` (`KENTER_RELAYER`) if
 /// given, else every relay in the build's list, at its `/relayer` route. A
-/// relay on this computer is reached over http, any other over https. In
-/// random order, so spends spread over the relayers.
+/// relay on this computer is reached over http, any other over https.
 pub fn candidates(override_url: Option<&str>, relays: &[&str]) -> Vec<String> {
-    use rand::seq::SliceRandom;
     if let Some(url) = override_url.map(str::trim).filter(|u| !u.is_empty()) {
         return vec![url.to_string()];
     }
-    let mut out: Vec<String> = relays
+    relays
         .iter()
         .map(|host| host.trim().trim_end_matches('/'))
         .filter(|host| !host.is_empty())
@@ -149,18 +147,18 @@ pub fn candidates(override_url: Option<&str>, relays: &[&str]) -> Vec<String> {
             let local = matches!(name, "localhost" | "127.0.0.1" | "[::1]");
             format!("{}://{host}/relayer", if local { "http" } else { "https" })
         })
-        .collect();
-    out.shuffle(&mut rand::thread_rng());
-    out
+        .collect()
 }
 
-/// The first of `candidates` that serves every one of `contracts` with one
-/// fee pool: its client, account, and what it asks in each. Each that does
-/// not is passed over and said why, so a wallet with none learns what each
-/// answered.
+/// One of `candidates`, at random, that serves every one of `contracts`
+/// with one fee pool: its client, account, and what it asks in each. They
+/// are asked in a new random order on every call, so a wallet that picks
+/// for each note spreads its notes over the relayers and none of them sees
+/// a whole payment. Each that does not serve is passed over and said why,
+/// so a wallet with none learns what each answered.
 pub async fn pick(candidates: &[String], contracts: &[&str]) -> Result<(RelayerClient, String, Vec<ServedContract>), String> {
     let mut why = Vec::new();
-    for url in candidates {
+    for url in shuffled(candidates) {
         match serves_all(url, contracts).await {
             Ok(found) => return Ok(found),
             Err(e) => why.push(e),
@@ -170,6 +168,13 @@ pub async fn pick(candidates: &[String], contracts: &[&str]) -> Result<(RelayerC
         return Err("this build lists no relayer".into());
     }
     Err(format!("no relayer can take this spend: {}", why.join("; ")))
+}
+
+fn shuffled(candidates: &[String]) -> Vec<&String> {
+    use rand::seq::SliceRandom;
+    let mut order: Vec<&String> = candidates.iter().collect();
+    order.shuffle(&mut rand::thread_rng());
+    order
 }
 
 async fn serves_all(url: &str, contracts: &[&str]) -> Result<(RelayerClient, String, Vec<ServedContract>), String> {
@@ -449,12 +454,20 @@ mod candidate_tests {
         }
     }
 
+    /// Each pick asks the relayers in an order of its own.
     #[test]
-    fn the_order_is_not_fixed() {
+    fn the_order_asked_is_new_each_time() {
         let relays: Vec<String> = (0..8).map(|i| format!("r{i}.example.org")).collect();
         let relays: Vec<&str> = relays.iter().map(String::as_str).collect();
-        let first = candidates(None, &relays);
-        assert!((0..20).any(|_| candidates(None, &relays) != first), "always the same order");
+        let listed = candidates(None, &relays);
+        assert_eq!(listed, candidates(None, &relays), "the list itself keeps its order");
+        let first = shuffled(&listed);
+        assert!((0..20).any(|_| shuffled(&listed) != first), "always the same order");
+        let mut all = shuffled(&listed);
+        all.sort();
+        let mut want: Vec<&String> = listed.iter().collect();
+        want.sort();
+        assert_eq!(all, want, "every relayer is still asked");
     }
 
     #[tokio::test]

@@ -76,6 +76,8 @@ pub struct Synced {
     pub state: TreeState,
     /// Leaves added by this sync.
     pub new_leaves: usize,
+    /// When the reading began, since the Unix epoch.
+    pub began: std::time::Duration,
 }
 
 /// Brings the copy of `contract`'s tree up to date, checks it against the
@@ -117,6 +119,9 @@ pub async fn synced_tree<C: PrivateChain>(
         }
         Ok(())
     };
+    // The time the reading began: what it shows is the ledger no later
+    // than this.
+    let began = now();
     let head = chain.tree_state(contract).await?;
     check(&head)?;
     let mut cache = load_tree(wallet_dir, contract, head.depth);
@@ -128,6 +133,117 @@ pub async fn synced_tree<C: PrivateChain>(
     if cache != before || !path.exists() {
         save_tree(wallet_dir, &cache)?;
     }
+    write_stamp(wallet_dir, contract, SYNCED, began);
     let new_leaves = cache.leaves().len().saturating_sub(had);
-    Ok(Synced { cache, state, new_leaves })
+    Ok(Synced { cache, state, new_leaves, began })
+}
+
+// ── A copy used without asking the ledger ──
+//
+// A wallet that syncs just before and just after each spend shows its
+// endpoint which spend was its own, by the timing alone. So an application
+// syncs on a clock of its own and spends from the copy it already has: a
+// proof against a root up to a day old is good.
+//
+// That leaves one thing to get right. The wallet's records are corrected
+// from a copy (`private_notes::refresh`), and a copy read before the
+// wallet's own last transaction does not show that transaction: corrected
+// from it, a note just deposited would go back to waiting and a note just
+// spent would come back. So each contract has two times on disk, when its
+// copy was last read from the ledger and when this wallet last sent it
+// something, and the records are corrected only from a copy read after the
+// last send.
+
+const SYNCED: &str = "synced";
+const SENT: &str = "sent";
+
+fn now() -> std::time::Duration {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+}
+
+fn stamp_path(wallet_dir: &Path, contract: &str, what: &str) -> Option<PathBuf> {
+    tree_path(wallet_dir, contract).ok().map(|p| p.with_extension(what))
+}
+
+fn write_stamp(wallet_dir: &Path, contract: &str, what: &str, at: std::time::Duration) {
+    // Best effort: without the file the copy counts as never read, or the
+    // wallet as never having sent, and the next sync puts both right.
+    if let Some(path) = stamp_path(wallet_dir, contract, what) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, at.as_millis().to_string());
+    }
+}
+
+fn read_stamp(wallet_dir: &Path, contract: &str, what: &str) -> Option<std::time::Duration> {
+    let text = std::fs::read_to_string(stamp_path(wallet_dir, contract, what)?).ok()?;
+    text.trim().parse::<u64>().ok().map(std::time::Duration::from_millis)
+}
+
+/// Records that this wallet has just sent `contract` a transaction, or
+/// tried to and cannot tell. Call it after every deposit, payment and
+/// redemption, whether sent directly or through a relayer.
+pub fn mark_sent(wallet_dir: &Path, contract: &str) {
+    write_stamp(wallet_dir, contract, SENT, now());
+}
+
+/// A copy of a contract's tree and whether the wallet's records may be
+/// corrected from it.
+#[derive(Debug, Clone)]
+pub struct Copy {
+    pub cache: TreeCache,
+    /// The copy was read from the ledger after this wallet's last send to
+    /// the contract. False for a copy that may not show that send yet.
+    pub current: bool,
+}
+
+/// The copy of `contract`'s tree to work from.
+///
+/// With `recent`, the copy on disk is used as it is when it was read from
+/// the ledger no longer ago than that, and nothing is asked of any
+/// endpoint. Otherwise, or with no `recent`, the copy is synced first
+/// ([`synced_tree`]).
+pub async fn tree_for_use<C: PrivateChain>(
+    chain: &C,
+    wallet_dir: &Path,
+    contract: &str,
+    expected: Option<Expected<'_>>,
+    recent: Option<std::time::Duration>,
+) -> Result<Copy> {
+    if let Some(max_age) = recent {
+        let read = read_stamp(wallet_dir, contract, SYNCED);
+        let fresh = read.is_some_and(|at| now().saturating_sub(at) <= max_age && at <= now());
+        let on_disk = tree_path(wallet_dir, contract).is_ok_and(|p| p.exists());
+        if fresh && on_disk {
+            let cache = load_tree(wallet_dir, contract, TREE_DEPTH as u32);
+            let sent = read_stamp(wallet_dir, contract, SENT);
+            let current = match (read, sent) {
+                (Some(read), Some(sent)) => read > sent,
+                _ => true,
+            };
+            return Ok(Copy { cache, current });
+        }
+    }
+    let synced = synced_tree(chain, wallet_dir, contract, expected).await?;
+    // A sync that began before a send finished may not show it either.
+    let current = read_stamp(wallet_dir, contract, SENT).is_none_or(|sent| synced.began > sent);
+    Ok(Copy { cache: synced.cache, current })
+}
+
+/// Corrects the records of `target`'s notes from `copy`
+/// ([`crate::private_notes::refresh`]), unless the copy may not show this
+/// wallet's last send: then the records are left as that send wrote them.
+pub async fn refresh_from<S>(
+    store: &mut S,
+    copy: &Copy,
+    target: &crate::private_notes::Target,
+) -> Result<crate::private_notes::Refreshed>
+where
+    S: crate::private_notes::PrivateStore,
+{
+    if !copy.current {
+        return Ok(Default::default());
+    }
+    crate::private_notes::refresh(store, &copy.cache, target).await
 }

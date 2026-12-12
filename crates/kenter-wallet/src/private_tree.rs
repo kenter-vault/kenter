@@ -207,7 +207,10 @@ impl TreeCache {
     /// whole, well-formed copy. The leaves are not trusted on that account:
     /// a copy read from disk goes through [`sync`] like any other, and a
     /// wrong leaf in it fails the root check. The nullifiers have no such
-    /// check, so the file is trusted for them as the endpoint is.
+    /// check, so the file is trusted for them as the endpoint is. A copy
+    /// used between syncs (`private_files::tree_for_use`) is used as the
+    /// last sync left it: a leaf changed on disk since then gives a proof
+    /// the contract refuses, and the next sync fetches the copy again.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let rest = bytes.strip_prefix(MAGIC)?;
         let (len, rest) = rest.split_at_checked(2)?;
