@@ -2029,7 +2029,13 @@ impl App {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
-            if proxy.send_event(UiEvent::Wallet(load_view(Some(creds.clone()), true))).is_err() {
+            // Not while a job is writing the same records; the next one
+            // will do.
+            let view = match private_jobs::RECORDS.try_lock() {
+                Ok(_held) => load_view(Some(creds.clone()), true),
+                Err(_) => continue,
+            };
+            if proxy.send_event(UiEvent::Wallet(view)).is_err() {
                 return;
             }
         });

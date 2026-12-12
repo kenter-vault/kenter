@@ -582,6 +582,14 @@ fn a_recent_copy_is_used_unread_and_never_undoes_the_wallets_own_send() {
     assert!(run(tree_for_use(&chain, &dir, CONTRACT, None, recent)).unwrap().current);
     chain.0.borrow_mut().refuse = false;
 
+    // A send recorded in the future (the clock was set back since) does not
+    // hold readings back until the clock passes it: the next one is current.
+    let far = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap() + Duration::from_secs(86_400);
+    std::fs::write(dir.join("private").join(format!("{CONTRACT}.sent")), far.as_millis().to_string()).unwrap();
+    assert!(!run(tree_for_use(&chain, &dir, CONTRACT, None, recent)).unwrap().current);
+    std::thread::sleep(Duration::from_millis(5));
+    assert!(run(tree_for_use(&chain, &dir, CONTRACT, None, None)).unwrap().current);
+
     // A copy older than allowed is read again.
     std::thread::sleep(Duration::from_millis(5));
     chain.0.borrow_mut().leaves.push(Field::from_u128(77));

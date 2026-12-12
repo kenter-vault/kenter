@@ -38,6 +38,18 @@ pub fn deposit_view(selected: usize, count: u32, from: Option<String>, state: Pr
     }
 }
 
+/// Held by whatever is writing the wallet's private records: a job for as
+/// long as it runs, or the wallet's own clock for one reading. A record is
+/// read, changed and written back in separate steps, so a reading that
+/// corrected records while a job was writing them could put back an older
+/// copy of a note over the job's. The clock does not wait for this: when
+/// a job holds it, that reading is skipped.
+pub static RECORDS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn records() -> std::sync::MutexGuard<'static, ()> {
+    RECORDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -55,6 +67,7 @@ pub async fn deposit_job(
     entry: PrivateEntry,
     count: u32,
 ) -> PrivateDepositState {
+    let _records = records();
     let mut landed = 0u32;
     let fail = |landed: u32, message: String| PrivateDepositState::Failed { landed, message };
     let net = Network::current();
@@ -184,6 +197,7 @@ pub async fn make_request(
     session: SessionCreds,
     pieces: Vec<PrivateEntry>,
 ) -> Result<Made, String> {
+    let _records = records();
     let mut w = open(creds, &session)?;
     // Synced first: a new note must not be one already in a tree.
     let dir = kenter_ui::wallet::default_wallet_dir().ok_or("set KENTER_WALLET_DIR")?;
@@ -465,6 +479,7 @@ pub async fn pay_request(
     request: notes::PaymentRequest,
     pay: Vec<(usize, String)>,
 ) -> kenter_ui::PrivatePayState {
+    let _records = records();
     use kenter_ui::PrivatePayState;
     let total = pay.len() as u32;
     let mut paid = 0u32;
@@ -676,6 +691,7 @@ pub async fn redeem_notes(
     ids: Vec<String>,
     to: String,
 ) -> kenter_ui::PrivateRedeemState {
+    let _records = records();
     use kenter_ui::PrivateRedeemState;
     let total = ids.len() as u32;
     let mut redeemed = 0u32;
@@ -784,6 +800,7 @@ pub async fn redeem_notes(
 /// restored from its recovery phrase, which is a private wallet's whole
 /// backup. Says what was found, in the holder's words.
 pub async fn recover(creds: kenter_wallet::StoreCredentials, session: SessionCreds) -> Result<String, String> {
+    let _records = records();
     let mut w = open(creds, &session)?;
     let dir = kenter_ui::wallet::default_wallet_dir().ok_or("set KENTER_WALLET_DIR")?;
     let synced = sync_all(&mut w.store, &dir, None).await?;

@@ -188,6 +188,20 @@ pub fn mark_sent(wallet_dir: &Path, contract: &str) {
     write_stamp(wallet_dir, contract, SENT, now());
 }
 
+/// When this wallet last sent `contract` something. A time in the future
+/// means the clock has been set back since: the send was really before
+/// now, and left as it is it would hold every reading back until the clock
+/// passed it. It is rewritten as now.
+fn last_sent(wallet_dir: &Path, contract: &str) -> Option<std::time::Duration> {
+    let sent = read_stamp(wallet_dir, contract, SENT)?;
+    let now = now();
+    if sent > now {
+        write_stamp(wallet_dir, contract, SENT, now);
+        return Some(now);
+    }
+    Some(sent)
+}
+
 /// A copy of a contract's tree and whether the wallet's records may be
 /// corrected from it.
 #[derive(Debug, Clone)]
@@ -217,8 +231,7 @@ pub async fn tree_for_use<C: PrivateChain>(
         let on_disk = tree_path(wallet_dir, contract).is_ok_and(|p| p.exists());
         if fresh && on_disk {
             let cache = load_tree(wallet_dir, contract, TREE_DEPTH as u32);
-            let sent = read_stamp(wallet_dir, contract, SENT);
-            let current = match (read, sent) {
+            let current = match (read, last_sent(wallet_dir, contract)) {
                 (Some(read), Some(sent)) => read > sent,
                 _ => true,
             };
@@ -227,7 +240,7 @@ pub async fn tree_for_use<C: PrivateChain>(
     }
     let synced = synced_tree(chain, wallet_dir, contract, expected).await?;
     // A sync that began before a send finished may not show it either.
-    let current = read_stamp(wallet_dir, contract, SENT).is_none_or(|sent| synced.began > sent);
+    let current = last_sent(wallet_dir, contract).is_none_or(|sent| synced.began > sent);
     Ok(Copy { cache: synced.cache, current })
 }
 
