@@ -623,6 +623,14 @@ where
     }
 }
 
+/// Whether the tree holds `commitment` at `position`.
+fn is_at(cache: &TreeCache, commitment: &[u8; 32], position: u64) -> bool {
+    match (Field::from_bytes(commitment), cache.leaves().get(position as usize)) {
+        (Some(c), Some(leaf)) => *leaf == c,
+        _ => false,
+    }
+}
+
 /// Where `commitment` is in the tree, if it is.
 pub fn position_in(cache: &TreeCache, commitment: &[u8; 32]) -> Option<u64> {
     let c = Field::from_bytes(commitment)?;
@@ -684,6 +692,9 @@ pub struct Refreshed {
     pub spent: Vec<String>,
     /// Ids of notes that were recorded as spent and are not.
     pub unspent: Vec<String>,
+    /// Ids of notes recorded at a position where the tree does not hold
+    /// them, and found nowhere else in it.
+    pub unplaced: Vec<String>,
 }
 
 /// Corrects the records of `target`'s notes from `cache`, which must have
@@ -694,6 +705,12 @@ pub struct Refreshed {
 /// becomes unsettled. A note whose nullifier is in the list of spent notes
 /// is spent, whoever spent it and from wherever. A note recorded as spent
 /// whose nullifier is not in the list comes back.
+///
+/// A recorded position is checked every time, not only set once. A note
+/// that is not in the tree where it was recorded takes the position it is
+/// found at, or none: it is then not yet seen in the tree again, and no
+/// longer counted as held. That is what mends a record made from a tree an
+/// endpoint lied about.
 pub async fn refresh<S>(store: &mut S, cache: &TreeCache, target: &Target) -> Result<Refreshed>
 where
     S: PrivateStore,
@@ -704,14 +721,24 @@ where
             continue;
         }
         let mut changed = false;
-        if note.position.is_none() {
-            if let Some(position) = position_in(cache, &note.commitment) {
-                note.position = Some(position);
+        let found = match note.position {
+            Some(p) if is_at(cache, &note.commitment, p) => Some(p),
+            _ => position_in(cache, &note.commitment),
+        };
+        if found != note.position {
+            let was_placed = note.position.is_some();
+            note.position = found;
+            changed = true;
+            if found.is_none() {
+                if matches!(note.state, NoteState::Held | NoteState::Unsettled) {
+                    note.state = NoteState::Pending;
+                }
+                out.unplaced.push(note.id());
+            } else if !was_placed {
                 if note.state == NoteState::Pending {
                     note.state = unspent_state(&note);
                 }
                 out.confirmed.push(note.id());
-                changed = true;
             }
         }
         if note.position.is_some() {

@@ -411,7 +411,7 @@ async fn sync_one(store: &mut FileStore, dir: &std::path::Path, net: Network, e:
     let value = fmt_value(e.denomination, e);
     // Only reads: the source account is never used to send.
     let client = PrivateClient::new(TxBuilder::new(net.rpc_client(), StellarKeypair::random()), e.contract);
-    let expected = Expected { asset: e.asset, denomination: e.denomination as i128 };
+    let expected = Expected { asset: e.asset, denomination: e.denomination as i128, verifier: e.verifier };
     let synced = private_files::synced_tree(&client, dir, e.contract, Some(expected))
         .await
         .map_err(|err| match err {
@@ -437,6 +437,7 @@ pub fn sample() -> WalletView {
         decimals: 7,
         denomination: 100_000_000,
         contract: "CTEN",
+        verifier: "CVERIFIER",
     };
     let one = PrivateEntry { denomination: 10_000_000, contract: "CONE", ..ten };
     let mut v = view("testnet", &[ten, one], &[], &Checked::Synced);
@@ -477,6 +478,7 @@ mod tests {
         decimals: 7,
         denomination: 100_000_000,
         contract: "CTEN",
+        verifier: "CVERIFIER",
     };
     const ONE: PrivateEntry = PrivateEntry { denomination: 10_000_000, contract: "CONE", ..TEN };
 

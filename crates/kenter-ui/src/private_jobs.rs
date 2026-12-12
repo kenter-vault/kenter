@@ -84,7 +84,7 @@ pub async fn deposit_job(
         let _ = proxy.send_event(UiEvent::PrivateDeposit(PrivateDepositState::Working { landed, total: count, what }));
     };
     step(0, format!("checking the {value} contract"));
-    let expected = Expected { asset: entry.asset, denomination: entry.denomination as i128 };
+    let expected = Expected { asset: entry.asset, denomination: entry.denomination as i128, verifier: entry.verifier };
     let synced = match private_files::synced_tree(&client, &dir, entry.contract, Some(expected)).await {
         Ok(s) => s,
         Err(e) => return fail(0, e.to_string()),
@@ -243,7 +243,7 @@ pub fn watch_request(
                     TxBuilder::new(net.rpc_client(), kenter_crypto::keypair::StellarKeypair::random()),
                     entry.contract,
                 );
-                let expected = Expected { asset: entry.asset, denomination: entry.denomination as i128 };
+                let expected = Expected { asset: entry.asset, denomination: entry.denomination as i128, verifier: entry.verifier };
                 let synced = private_files::synced_tree(&client, &dir, entry.contract, Some(expected))
                     .await
                     .map_err(|e| e.to_string())?;
@@ -322,7 +322,7 @@ pub async fn check_request(creds: kenter_wallet::StoreCredentials, text: &str) -
             TxBuilder::new(net.rpc_client(), kenter_crypto::keypair::StellarKeypair::random()),
             e.contract,
         );
-        let expected = Expected { asset: e.asset, denomination: e.denomination as i128 };
+        let expected = Expected { asset: e.asset, denomination: e.denomination as i128, verifier: e.verifier };
         let synced = private_files::synced_tree(&client, &dir, e.contract, Some(expected))
             .await
             .map_err(|err| err.to_string())?;
@@ -427,7 +427,7 @@ async fn relayed_fees(
         TxBuilder::new(Network::current().rpc_client(), kenter_crypto::keypair::StellarKeypair::random()),
         entry.contract,
     );
-    let expected = Expected { asset: entry.asset, denomination: entry.denomination as i128 };
+    let expected = Expected { asset: entry.asset, denomination: entry.denomination as i128, verifier: entry.verifier };
     let synced = private_files::synced_tree(&reader, dir, entry.contract, Some(expected)).await.map_err(|e| e.to_string())?;
     let fee_target = target_of(&entry)?;
     notes::refresh(store, &synced.cache, &fee_target).await.map_err(|e| e.to_string())?;
@@ -507,7 +507,7 @@ pub async fn pay_request(
         };
         step(format!("note {} of {total}: reading its contract", k + 1));
         let mut client = PrivateClient::new(TxBuilder::new(net.rpc_client(), submitter.clone()), entry.contract);
-        let expected = Expected { asset: entry.asset, denomination: entry.denomination as i128 };
+        let expected = Expected { asset: entry.asset, denomination: entry.denomination as i128, verifier: entry.verifier };
         let synced = match private_files::synced_tree(&client, &dir, entry.contract, Some(expected)).await {
             Ok(s) => s,
             Err(e) => return fail(paid, e.to_string()),
@@ -588,7 +588,7 @@ async fn sync_all(
             TxBuilder::new(net.rpc_client(), kenter_crypto::keypair::StellarKeypair::random()),
             e.contract,
         );
-        let expected = Expected { asset: e.asset, denomination: e.denomination as i128 };
+        let expected = Expected { asset: e.asset, denomination: e.denomination as i128, verifier: e.verifier };
         let synced = private_files::synced_tree(&client, dir, e.contract, Some(expected))
             .await
             .map_err(|err| err.to_string())?;

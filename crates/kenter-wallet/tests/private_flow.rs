@@ -476,6 +476,69 @@ fn amounts_split_into_notes_and_notes_are_picked_for_an_amount() {
     assert_eq!(pick_for_amount(&notes, 2 * d), Some(vec![small[1].id(), small[2].id()]));
 }
 
+/// An endpoint that lies once, serving a tree with the wallet's requested
+/// note in it, does not leave the wallet believing it was paid. Once the
+/// true tree is read, the note is waiting again and the wallet syncs.
+#[test]
+fn a_payment_an_endpoint_invented_is_forgotten_when_the_truth_is_read() {
+    let chain = world();
+    let mut a = Wallet::new("lie-a", 1, &chain);
+    let mut b = Wallet::new("lie-b", 2, &chain);
+    a.deposit(NoteScheme::Spend).unwrap();
+    let wanted = b.receive();
+
+    // The lie: the true leaf, some invented ones, and the requested note.
+    let truth = chain.0.borrow().leaves.clone();
+    {
+        let mut w = chain.0.borrow_mut();
+        w.leaves.extend((1..=4).map(|i| Field::from_u128(900 + i)));
+        w.leaves.push(Field::from_bytes(&wanted.commitment).unwrap());
+    }
+    assert_eq!(b.sync().confirmed, vec![wanted.id()]);
+    assert_eq!((b.note(&wanted.id()).state, b.held()), (NoteState::Held, 1));
+
+    // The truth, shorter than the lie.
+    chain.0.borrow_mut().leaves = truth;
+    assert_eq!(b.sync().unplaced, vec![wanted.id()]);
+    let note = b.note(&wanted.id());
+    assert_eq!((note.state, note.position, b.held()), (NoteState::Pending, None, 0));
+
+    // The truth after it has grown past the lie, with another leaf where
+    // the lie had put the note. Then a real payment is seen as usual.
+    chain.0.borrow_mut().leaves.push(Field::from_bytes(&wanted.commitment).unwrap());
+    b.sync();
+    chain.0.borrow_mut().leaves.pop();
+    chain.0.borrow_mut().leaves.extend((1..=6).map(|i| Field::from_u128(950 + i)));
+    assert_eq!(b.sync().unplaced, vec![wanted.id()]);
+    assert_eq!(b.held(), 0);
+    chain.0.borrow_mut().leaves.push(Field::from_bytes(&wanted.commitment).unwrap());
+    assert_eq!(b.sync().confirmed, vec![wanted.id()]);
+    assert_eq!((b.note(&wanted.id()).position, b.held()), (Some(7), 1));
+}
+
+/// A contract is used only if it is what the build lists it as: the same
+/// asset, the same denomination and the same proof verifier.
+#[test]
+fn a_contract_that_is_not_what_the_build_lists_is_not_synced() {
+    use kenter_wallet::private_files::{synced_tree, Expected};
+    let chain = world();
+    let dir = std::env::temp_dir().join(format!("kenter-listed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let listed = Expected { asset: "CASSET", denomination: 10_000, verifier: "CVERIFIER" };
+    assert!(run(synced_tree(&chain, &dir, CONTRACT, Some(listed))).is_ok());
+    for (wrong, word) in [
+        (Expected { verifier: "COTHER", ..listed }, "checks proofs with CVERIFIER"),
+        (Expected { asset: "COTHER", ..listed }, "holds"),
+        (Expected { denomination: 1, ..listed }, "holds"),
+    ] {
+        match run(synced_tree(&chain, &dir, CONTRACT, Some(wrong))) {
+            Err(WalletError::TreeSync(m)) => assert!(m.contains(word), "{m}"),
+            other => panic!("{:?}", other.map(|s| s.state)),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_request_is_paid_once_and_in_its_own_contract() {
     let chain = world();

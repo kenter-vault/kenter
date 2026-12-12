@@ -338,6 +338,7 @@ mod tests {
         decimals: 7,
         denomination: 10_000_000,
         contract: "CDWPZVJIXMBIZNF53XUEOF37WNLBJZD7B2DU5UCYQ5EHMCUUT44ECEX7",
+        verifier: "CAN6HRBUJQL5YMADPHU63K7BXJPDY5MRKRXCJ7LQ4CUZ4IBIHMCO33Z3",
     };
     const FEE: PrivateEntry = PrivateEntry {
         denomination: 1_000_000,

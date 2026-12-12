@@ -10,7 +10,10 @@
 # crates/kenter-client/src/network.rs. For each contract:
 #
 #   - its verifier holds the key in contract/tests/fixtures/vk, the key of
-#     circuits/kenter_note at the depth the fixtures were made at;
+#     circuits/kenter_note at the depth the fixtures were made at, and that
+#     key is the one whose hash the wallet's build lists (PRIVATE_VK_SHA256);
+#   - when the ids came from the build's list, its verifier is the one the
+#     list names;
 #   - its depth is that depth;
 #   - its verifier's installed code is target/verifier.wasm, when that file
 #     exists (scripts/build-verifier.sh builds it from the pinned source).
@@ -35,9 +38,12 @@ SOURCE=${KENTER_SOURCE:-testnet-deployer}
 DEPTH=${KENTER_DEPTH:-32}
 PY=$(command -v python3 || command -v python)
 
+LIST=../../crates/kenter-client/src/network.rs
+listed_verifier=
 if [ $# -eq 0 ]; then
   # shellcheck disable=SC2046
-  set -- $(grep -oE 'contract: "C[A-Z2-7]{55}"' ../../crates/kenter-client/src/network.rs | cut -d'"' -f2)
+  set -- $(grep -oE 'contract: "C[A-Z2-7]{55}"' "$LIST" | cut -d'"' -f2)
+  listed_verifier=$(grep -oE 'TESTNET_PRIVATE_VERIFIER: &str = "C[A-Z2-7]{55}"' "$LIST" | cut -d'"' -f2)
 fi
 [ $# -gt 0 ] || { echo "no contract ids given and none listed" >&2; exit 2; }
 
@@ -51,12 +57,19 @@ trap 'rm -rf "$work"' EXIT
 bad=0
 fail() { echo "FAIL  $*" >&2; bad=1; }
 
+listed_key=$(grep -oE 'PRIVATE_VK_SHA256: &str = "[0-9a-f]{64}"' "$LIST" | cut -d'"' -f2)
+if [ "$listed_key" = "$want_key" ]; then echo "ok    the build lists this circuit's key ($want_key)"
+else fail "the build lists key ${listed_key:-none}, this circuit's is $want_key"; fi
+
 for pool in "$@"; do
   echo "$pool"
   config=$(stellar contract invoke --id "$pool" --source "$SOURCE" "${NET[@]}" --send no -- config 2>/dev/null | tr -d '\r') \
     || { fail "cannot read its config"; continue; }
   verifier=$("$PY" -c "import sys,json; print(json.load(sys.stdin)['verifier'])" <<<"$config")
   depth=$("$PY" -c "import sys,json; print(json.load(sys.stdin)['depth'])" <<<"$config")
+  if [ -n "$listed_verifier" ] && [ "$verifier" != "$listed_verifier" ]; then
+    fail "its verifier is $verifier, the build lists $listed_verifier"
+  fi
   if [ "$depth" = "$DEPTH" ]; then echo "  ok    depth $depth"
   else fail "depth is $depth, the circuit's is $DEPTH"; fi
 

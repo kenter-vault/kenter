@@ -66,6 +66,7 @@ pub fn save_tree(wallet_dir: &Path, cache: &TreeCache) -> Result<()> {
 pub struct Expected<'a> {
     pub asset: &'a str,
     pub denomination: i128,
+    pub verifier: &'a str,
 }
 
 /// A synced copy and what it was checked against.
@@ -81,8 +82,8 @@ pub struct Synced {
 /// contract's root and list of spent notes, and saves it. Every user of the
 /// tree goes through here, so none of them uses a copy that failed a check.
 ///
-/// With `expected`, a contract whose asset or denomination differs is
-/// refused before anything is fetched.
+/// With `expected`, a contract whose asset, denomination or verifier
+/// differs is refused before anything is fetched.
 pub async fn synced_tree<C: PrivateChain>(
     chain: &C,
     wallet_dir: &Path,
@@ -105,6 +106,12 @@ pub async fn synced_tree<C: PrivateChain>(
                 return Err(WalletError::TreeSync(format!(
                     "{contract} holds {} of {}, not {} of {} as this build lists it",
                     state.denomination, state.asset, want.denomination, want.asset
+                )));
+            }
+            if state.verifier != want.verifier {
+                return Err(WalletError::TreeSync(format!(
+                    "{contract} checks proofs with {}, not {} as this build lists it",
+                    state.verifier, want.verifier
                 )));
             }
         }

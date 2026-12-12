@@ -78,6 +78,10 @@ pub struct PrivateEntry {
     pub denomination: u64,
     /// The private contract.
     pub contract: &'static str,
+    /// The proof verifier the contract was built with. The contract names
+    /// its verifier itself and can never change it; a wallet checks the two
+    /// agree before it uses the contract.
+    pub verifier: &'static str,
 }
 
 /// A network as compiled into a build.
@@ -153,6 +157,7 @@ pub const TESTNET_PRIVATE: &[PrivateEntry] = &[
         decimals: 7,
         denomination: 100_000_000,
         contract: "CCVARZR3INTYBVT6ODDK7M42GP4YWLNKJRT7TLECNVM2NR7B7OM6PBMC",
+        verifier: TESTNET_PRIVATE_VERIFIER,
     },
     PrivateEntry {
         code: "USDC",
@@ -161,6 +166,7 @@ pub const TESTNET_PRIVATE: &[PrivateEntry] = &[
         decimals: 7,
         denomination: 10_000_000,
         contract: "CDWPZVJIXMBIZNF53XUEOF37WNLBJZD7B2DU5UCYQ5EHMCUUT44ECEX7",
+        verifier: TESTNET_PRIVATE_VERIFIER,
     },
 ];
 
@@ -172,7 +178,17 @@ pub const TESTNET_PRIVATE_FEES: &[PrivateEntry] = &[PrivateEntry {
     decimals: 7,
     denomination: 1_000_000,
     contract: "CBWF6ZG2MPJZ2CMAS6YUZXO3YBO7MM2J3B3Z6W2R7Y3QZTBUZSON5L7J",
+    verifier: TESTNET_PRIVATE_VERIFIER,
 }];
+
+/// The verifier every testnet private contract was built with.
+pub const TESTNET_PRIVATE_VERIFIER: &str = "CAN6HRBUJQL5YMADPHU63K7BXJPDY5MRKRXCJ7LQ4CUZ4IBIHMCO33Z3";
+
+/// SHA-256 of the verification key of the note circuit at the depth wallets
+/// prove at. A verifier for these contracts must hold this key;
+/// `contracts/kenter-private/scripts/check-deployed.sh` reads each listed
+/// verifier's key back from the ledger and compares.
+pub const PRIVATE_VK_SHA256: &str = "b7fe7978ac493a3f0b6fda0757599df8ccf4b0c64dadba8d2bfaa2dfe2984579";
 
 /// Test USDC's Stellar Asset Contract on testnet.
 const TESTNET_USDC_SAC: &str = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";

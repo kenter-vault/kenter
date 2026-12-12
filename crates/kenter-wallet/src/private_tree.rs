@@ -35,9 +35,17 @@
 //! **A copy that fails is fetched again.** A sync first fetches only what
 //! the copy lacks. If that fails a check, the second attempt starts from
 //! nothing, so a copy spoilt on disk, or by a lying endpoint before, is
-//! mended by the next honest sync and never stays wrong. The one thing a
-//! fresh copy may not do is hold fewer leaves than the old one: leaves only
-//! grow, and the old ones passed a root check.
+//! mended by the next honest sync and never stays wrong.
+//!
+//! **The copy follows the latest reading, also when it is shorter.** The
+//! tree only grows, so a contract that reports fewer leaves than the copy
+//! holds means one of two things: this endpoint is behind, or an earlier
+//! one invented leaves. The wallet cannot tell which, since the old leaves
+//! passed a root check against a root the same endpoint supplied. Keeping
+//! the longer copy would leave a wallet that was lied to once unable to
+//! sync until the real tree outgrew the lie. So the copy is cut back to what
+//! is reported now, and grows again with the next reading. A proof against
+//! an older root is still good for about a day.
 
 use std::collections::HashSet;
 
@@ -249,8 +257,7 @@ impl TreeCache {
 /// state's digest. On any failure the copy is left as it was and must not
 /// be proved against.
 pub async fn sync<C: PrivateChain>(chain: &C, cache: &mut TreeCache) -> Result<TreeState> {
-    let floor = cache.leaves.len() as u64;
-    let first = match sync_once(chain, cache, floor).await {
+    let first = match sync_once(chain, cache).await {
         Ok((fresh, state)) => {
             *cache = fresh;
             return Ok(state);
@@ -259,7 +266,7 @@ pub async fn sync<C: PrivateChain>(chain: &C, cache: &mut TreeCache) -> Result<T
         Err(other) => return Err(other),
     };
     let empty = TreeCache::new(&cache.contract, cache.depth);
-    match sync_once(chain, &empty, floor).await {
+    match sync_once(chain, &empty).await {
         Ok((fresh, state)) => {
             *cache = fresh;
             Ok(state)
@@ -271,8 +278,8 @@ pub async fn sync<C: PrivateChain>(chain: &C, cache: &mut TreeCache) -> Result<T
 }
 
 /// One reading, built on `base`. Returns the new copy without touching
-/// `base`. `floor` is the fewest leaves a good answer may report.
-async fn sync_once<C: PrivateChain>(chain: &C, base: &TreeCache, floor: u64) -> Result<(TreeCache, TreeState)> {
+/// `base`.
+async fn sync_once<C: PrivateChain>(chain: &C, base: &TreeCache) -> Result<(TreeCache, TreeState)> {
     let cache = base;
     let state = chain.tree_state(&cache.contract).await?;
     if state.depth != cache.depth {
@@ -284,18 +291,11 @@ async fn sync_once<C: PrivateChain>(chain: &C, base: &TreeCache, floor: u64) -> 
     if state.count > state.capacity() {
         return Err(WalletError::TreeSync("the contract reports more leaves than its tree holds".into()));
     }
-    let have = cache.leaves.len() as u64;
-    if state.count < have.max(floor) {
-        // A tree only grows. Either this is not the contract the copy was
-        // made from, or the endpoint is serving an older state.
-        return Err(WalletError::TreeSync(format!(
-            "the contract reports {} leaves and the copy already holds {}",
-            state.count,
-            have.max(floor)
-        )));
-    }
-
-    let mut leaves = cache.leaves.clone();
+    // Fewer leaves than the copy holds: the copy is cut back to the count
+    // reported (see the module notes). The root check below then decides
+    // whether what is left is this contract's tree.
+    let have = (cache.leaves.len() as u64).min(state.count);
+    let mut leaves = cache.leaves[..have as usize].to_vec();
     let mut next = have;
     while next < state.count {
         let want = (state.count - next).min(LEAF_BATCH as u64) as u32;
@@ -529,14 +529,35 @@ mod tests {
         assert!(cache.leaves().is_empty());
     }
 
+    /// An endpoint that is behind, or the truth after an endpoint that
+    /// invented leaves: the copy follows the reading and grows again.
     #[test]
-    fn a_contract_that_reports_fewer_leaves_than_the_copy_holds_fails_the_sync() {
+    fn a_contract_that_reports_fewer_leaves_than_the_copy_holds_cuts_the_copy_back() {
         let chain = Fake::with(10);
         let mut cache = TreeCache::new("CPOOL", 32);
         run(sync(&chain, &mut cache)).unwrap();
         chain.behind.set(3);
-        assert!(matches!(run(sync(&chain, &mut cache)), Err(WalletError::TreeSync(_))));
+        let calls = chain.leaf_calls.get();
+        assert_eq!(run(sync(&chain, &mut cache)).unwrap().count, 7);
+        assert_eq!(cache.leaves().len(), 7);
+        assert_eq!(chain.leaf_calls.get(), calls, "nothing is fetched to cut back");
+        chain.behind.set(0);
+        run(sync(&chain, &mut cache)).unwrap();
         assert_eq!(cache.leaves().len(), 10);
+    }
+
+    /// A copy holding leaves the contract never had, at positions the
+    /// contract has since filled with others, is fetched again whole.
+    #[test]
+    fn a_copy_with_invented_leaves_is_replaced_by_the_true_tree() {
+        let liar = Fake::with(12);
+        let mut cache = TreeCache::new("CPOOL", 32);
+        run(sync(&liar, &mut cache)).unwrap();
+        // The truth: the first five are the same, then three others.
+        let honest = Fake::with(5);
+        honest.leaves.borrow_mut().extend((101..=103).map(Field::from_u128));
+        assert_eq!(run(sync(&honest, &mut cache)).unwrap().count, 8);
+        assert_eq!(cache.leaves(), &honest.leaves.borrow()[..]);
     }
 
     #[test]

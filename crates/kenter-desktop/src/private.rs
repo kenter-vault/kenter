@@ -206,7 +206,7 @@ fn sender(c: &Common) -> Result<PrivateClient, String> {
 async fn synced_tree(client: &PrivateClient, wallet_dir: &Path) -> Result<(TreeCache, TreeState, usize), String> {
     let contract = client.contract_id().to_string();
     let listed = kenter_client::network::built().private.iter().find(|e| e.contract == contract);
-    let expected = listed.map(|e| private_files::Expected { asset: e.asset, denomination: e.denomination as i128 });
+    let expected = listed.map(|e| private_files::Expected { asset: e.asset, denomination: e.denomination as i128, verifier: e.verifier });
     let s = private_files::synced_tree(client, wallet_dir, &contract, expected)
         .await
         .map_err(|e| e.to_string())?;
