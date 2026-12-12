@@ -341,6 +341,9 @@ fn position_of(done: &InvokeResult) -> Result<u32, ClientError> {
 }
 
 #[cfg(feature = "wallet")]
+pub use chain::HttpMirror;
+
+#[cfg(feature = "wallet")]
 mod chain {
     use super::PrivateClient;
     use kenter_wallet::private_tree::{PrivateChain, TreeState};
@@ -380,6 +383,48 @@ mod chain {
         async fn nullifiers(&self, contract: &str, start: u64, count: u32) -> Result<Vec<[u8; 32]>> {
             self.same(contract)?;
             PrivateClient::nullifiers(self, start, count).await.map_err(err)
+        }
+    }
+
+    /// A mirror of private contracts' leaves and spent nullifiers, read
+    /// over http (`kenter_wallet::private_mirror`). Experimental.
+    ///
+    /// What it serves is checked against the ledger by the sync, so the
+    /// mirror need not be trusted. It is reached over https unless it runs
+    /// on this computer, as a relayer is: over plain http anyone on the
+    /// path could see which contract the wallet follows.
+    pub struct HttpMirror {
+        base: String,
+        http: reqwest::Client,
+    }
+
+    impl HttpMirror {
+        /// `base` is the address the chunk folders are under.
+        pub fn new(base: &str) -> std::result::Result<Self, String> {
+            let base = base.trim().trim_end_matches('/');
+            crate::relayer::accept_url(base).map_err(|e| e.replace("a relayer", "a mirror"))?;
+            let http = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .map_err(|e| e.to_string())?;
+            Ok(HttpMirror { base: base.to_string(), http })
+        }
+    }
+
+    impl kenter_wallet::private_mirror::ChunkSource for HttpMirror {
+        async fn chunk(&self, contract: &str, kind: kenter_wallet::private_mirror::Kind, index: u64) -> Option<Vec<u8>> {
+            use kenter_wallet::private_mirror::{chunk_path, CHUNK};
+            let url = format!("{}/{}", self.base, chunk_path(contract, kind, index));
+            let answer = self.http.get(url).send().await.ok()?;
+            if !answer.status().is_success() {
+                return None;
+            }
+            // More than a chunk holds is not a chunk; do not read it in.
+            if answer.content_length().is_some_and(|n| n > CHUNK * 32) {
+                return None;
+            }
+            let bytes = answer.bytes().await.ok()?;
+            (bytes.len() as u64 <= CHUNK * 32).then(|| bytes.to_vec())
         }
     }
 

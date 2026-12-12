@@ -61,4 +61,11 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# The mirror example writes chunk files and builds test trees.
+kenter-wallet = { path = "../kenter-wallet", features = ["fs"] }
+kenter-note = { path = "../kenter-note" }
 tokio = { workspace = true, features = ["test-util"] }
+
+[[example]]
+name = "private_mirror"
+required-features = ["wallet"]

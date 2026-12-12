@@ -66,6 +66,7 @@ pub mod private;
 pub mod private_files;
 #[cfg(feature = "fs")]
 pub mod process_prover;
+pub mod private_mirror;
 pub mod private_notes;
 pub mod private_tree;
 pub mod sealed;

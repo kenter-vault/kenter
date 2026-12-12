@@ -107,6 +107,11 @@ pub trait PrivateChain {
 
     /// Whether the contract would accept a proof against this root now.
     async fn root_is_known(&self, contract: &str, root: &[u8; 32]) -> Result<bool>;
+
+    /// Told when leaves or nullifiers this source served failed a check,
+    /// before they are read again from nothing. A source with a second
+    /// place to read from switches to it; the ledger itself has none.
+    fn bulk_failed(&self) {}
 }
 
 /// The most leaves asked for in one call. An RPC takes 200 keys a request.
@@ -161,6 +166,11 @@ impl TreeCache {
     /// The leaves, in the tree's order.
     pub fn leaves(&self) -> &[Field] {
         &self.leaves
+    }
+
+    /// The nullifiers, in the contract's order.
+    pub fn spent(&self) -> &[[u8; 32]] {
+        &self.spent
     }
 
     /// How many nullifiers the copy holds.
@@ -268,6 +278,7 @@ pub async fn sync<C: PrivateChain>(chain: &C, cache: &mut TreeCache) -> Result<T
         Err(WalletError::TreeSync(m)) => m,
         Err(other) => return Err(other),
     };
+    chain.bulk_failed();
     let empty = TreeCache::new(&cache.contract, cache.depth);
     match sync_once(chain, &empty).await {
         Ok((fresh, state)) => {

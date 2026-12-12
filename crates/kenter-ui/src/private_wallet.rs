@@ -374,6 +374,32 @@ pub async fn local(store: &FileStore) -> Option<WalletView> {
 /// would show the endpoint whose spend it was.
 pub const RECENT: Option<std::time::Duration> = Some(std::time::Duration::from_secs(600));
 
+/// A mirror of the contracts' leaves and spent nullifiers, if
+/// `KENTER_PRIVATE_MIRROR` names one. Experimental: what a mirror serves is
+/// checked against the ledger like anything else, and without the setting
+/// everything is read from the ledger.
+pub fn mirror() -> Option<kenter_client::private::HttpMirror> {
+    let url = std::env::var("KENTER_PRIVATE_MIRROR").ok()?;
+    kenter_client::private::HttpMirror::new(&url).ok()
+}
+
+/// [`private_files::tree_for_use`], through the mirror when there is one.
+pub async fn copy_of(
+    client: &PrivateClient,
+    dir: &std::path::Path,
+    contract: &str,
+    expected: Option<Expected<'_>>,
+    recent: Option<std::time::Duration>,
+) -> kenter_wallet::Result<private_files::Copy> {
+    match mirror() {
+        Some(m) => {
+            let source = kenter_wallet::private_mirror::Mirrored::new(client, &m);
+            private_files::tree_for_use(&source, dir, contract, expected, recent).await
+        }
+        None => private_files::tree_for_use(client, dir, contract, expected, recent).await,
+    }
+}
+
 /// How long to wait before the next reading of the ledger: two to five
 /// minutes, at random, so readings keep no rhythm and follow no action.
 pub fn next_reading() -> std::time::Duration {
@@ -436,7 +462,7 @@ async fn sync_one(
     let client = PrivateClient::new(TxBuilder::new(net.rpc_client(), StellarKeypair::random()), e.contract);
     let expected = Expected { asset: e.asset, denomination: e.denomination as i128, verifier: e.verifier };
     let recent = if read_now { None } else { RECENT };
-    let copy = private_files::tree_for_use(&client, dir, e.contract, Some(expected), recent)
+    let copy = copy_of(&client, dir, e.contract, Some(expected), recent)
         .await
         .map_err(|err| match err {
             WalletError::TreeSync(why) => Checked::Refused(format!("the {value} contract's answers do not add up: {why}")),

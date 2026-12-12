@@ -260,7 +260,7 @@ pub fn watch_request(
                 );
                 let expected = Expected { asset: entry.asset, denomination: entry.denomination as i128, verifier: entry.verifier };
                 // Watching is asking: each look reads the ledger.
-                let copy = private_files::tree_for_use(&client, &dir, entry.contract, Some(expected), None)
+                let copy = private_wallet::copy_of(&client, &dir, entry.contract, Some(expected), None)
                     .await
                     .map_err(|e| e.to_string())?;
                 let target = target_of(entry)?;
@@ -339,7 +339,7 @@ pub async fn check_request(creds: kenter_wallet::StoreCredentials, text: &str) -
             e.contract,
         );
         let expected = Expected { asset: e.asset, denomination: e.denomination as i128, verifier: e.verifier };
-        let copy = private_files::tree_for_use(&client, &dir, e.contract, Some(expected), private_wallet::RECENT)
+        let copy = private_wallet::copy_of(&client, &dir, e.contract, Some(expected), private_wallet::RECENT)
             .await
             .map_err(|err| err.to_string())?;
         private_files::refresh_from(&mut store, &copy, &target_of(e)?).await.map_err(|err| err.to_string())?;
@@ -446,7 +446,7 @@ async fn relayed_fees(
         entry.contract,
     );
     let expected = Expected { asset: entry.asset, denomination: entry.denomination as i128, verifier: entry.verifier };
-    let synced = private_files::tree_for_use(&reader, dir, entry.contract, Some(expected), private_wallet::RECENT)
+    let synced = private_wallet::copy_of(&reader, dir, entry.contract, Some(expected), private_wallet::RECENT)
         .await
         .map_err(|e| e.to_string())?;
     let fee_target = target_of(&entry)?;
@@ -530,7 +530,7 @@ pub async fn pay_request(
         let mut client = PrivateClient::new(TxBuilder::new(net.rpc_client(), submitter.clone()), entry.contract);
         let expected = Expected { asset: entry.asset, denomination: entry.denomination as i128, verifier: entry.verifier };
         let synced =
-            match private_files::tree_for_use(&client, &dir, entry.contract, Some(expected), private_wallet::RECENT).await {
+            match private_wallet::copy_of(&client, &dir, entry.contract, Some(expected), private_wallet::RECENT).await {
                 Ok(s) => s,
                 Err(e) => return fail(paid, e.to_string()),
             };
@@ -634,7 +634,7 @@ async fn sync_all(
             e.contract,
         );
         let expected = Expected { asset: e.asset, denomination: e.denomination as i128, verifier: e.verifier };
-        let copy = private_files::tree_for_use(&client, dir, e.contract, Some(expected), recent)
+        let copy = private_wallet::copy_of(&client, dir, e.contract, Some(expected), recent)
             .await
             .map_err(|err| err.to_string())?;
         private_files::refresh_from(store, &copy, &target_of(&e)?).await.map_err(|err| err.to_string())?;
