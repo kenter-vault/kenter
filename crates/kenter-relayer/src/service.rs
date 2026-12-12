@@ -36,7 +36,7 @@ use kenter_crypto::keypair::StellarKeypair;
 use tokio::sync::{Mutex, Semaphore};
 use tracing::{info, warn};
 
-use crate::{relay_pay, relay_redeem, Call, Chain, Info, Outcome, PayRequest, RedeemRequest, Rules};
+use crate::{relay_pay, relay_redeem, Call, Chain, Held, Info, Outcome, PayRequest, RedeemRequest, Rules, SendError};
 
 /// Longest a request may take, checks and sends included.
 pub const REQUEST_LIMIT: Duration = Duration::from_secs(180);
@@ -172,17 +172,22 @@ impl Chain for Ledger {
         out.map_err(|e| e.to_string())
     }
 
-    async fn submit(&mut self, call: &Call) -> Result<String, String> {
+    async fn submit(&mut self, call: &Call) -> Result<String, SendError> {
+        let free = |why: String| SendError { charged: false, why };
         let _one_at_a_time = self.sending.lock().await;
         let out = match call {
             Call::Pay { contract, root, nullifier, successor, proof } => {
-                self.client(contract)?.pay(root, nullifier, successor, proof).await.map(|(_, done)| done)
+                self.client(contract).map_err(free)?.pay(root, nullifier, successor, proof).await.map(|(_, done)| done)
             }
             Call::Redeem { contract, root, nullifier, recipient, fee, fee_to, proof } => {
-                self.client(contract)?.redeem(root, nullifier, recipient, *fee, fee_to, proof).await
+                self.client(contract).map_err(free)?.redeem(root, nullifier, recipient, *fee, fee_to, proof).await
             }
         };
-        out.map(|done| done.tx_hash).map_err(|e| e.to_string())
+        // Only a transaction that was included and failed has been paid for.
+        out.map(|done| done.tx_hash).map_err(|e| SendError {
+            charged: matches!(e, kenter_client::ClientError::TransactionFailed { .. }),
+            why: e.to_string(),
+        })
     }
 }
 
@@ -190,6 +195,7 @@ impl Chain for Ledger {
 #[derive(Clone)]
 pub struct Service {
     rules: Arc<Rules>,
+    held: Arc<Held>,
     ledger: Ledger,
     account: String,
     busy: Arc<Semaphore>,
@@ -217,6 +223,7 @@ impl Service {
         }
         Ok(Self {
             rules: Arc::new(rules),
+            held: Arc::new(Held::default()),
             ledger: Ledger { secret: Arc::new(settings.secret), profile, rpc: settings.rpc, sending: Arc::new(Mutex::new(())) },
             account,
             busy: Arc::new(Semaphore::new(IN_FLIGHT)),
@@ -437,16 +444,16 @@ async fn info_handler(State(s): State<Service>) -> Json<Info> {
 
 async fn redeem_handler(State(s): State<Service>, Json(r): Json<RedeemRequest>) -> (StatusCode, Json<Outcome>) {
     let mut ledger = s.ledger.clone();
-    let rules = s.rules.clone();
+    let (rules, held) = (s.rules.clone(), s.held.clone());
     let contract = r.spend.contract.clone();
-    s.run("redeem", &contract, async move { relay_redeem(&rules, &mut ledger, &r).await }).await
+    s.run("redeem", &contract, async move { relay_redeem(&rules, &held, &mut ledger, &r).await }).await
 }
 
 async fn pay_handler(State(s): State<Service>, Json(r): Json<PayRequest>) -> (StatusCode, Json<Outcome>) {
     let mut ledger = s.ledger.clone();
-    let rules = s.rules.clone();
+    let (rules, held) = (s.rules.clone(), s.held.clone());
     let contract = r.spend.contract.clone();
-    s.run("pay", &contract, async move { relay_pay(&rules, &mut ledger, &r).await }).await
+    s.run("pay", &contract, async move { relay_pay(&rules, &held, &mut ledger, &r).await }).await
 }
 
 #[cfg(test)]

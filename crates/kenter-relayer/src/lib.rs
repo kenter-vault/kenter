@@ -14,10 +14,19 @@
 //! change where anything goes. All it decides is whether to submit. Each
 //! call is simulated before anything is sent, so a spend that cannot land
 //! costs the relayer nothing.
+//!
+//! A spend can still pass that check and then fail on the ledger, if
+//! something changes in between: a recipient who removes their trustline in
+//! the same ledger, say. The relayer pays for that transaction and the note
+//! stays unspent, so it could be tried again and again. After such a failure
+//! the relayer takes neither that note nor that recipient for a while
+//! ([`Held`]).
 
 pub mod service;
 
 use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use kenter_client::network::PrivateEntry;
 pub use kenter_client::relayer::{Info, Outcome, PayRequest, RedeemRequest, ServedContract, Spend};
@@ -49,7 +58,88 @@ pub trait Chain {
     /// Runs the call against the live ledger and sends nothing.
     async fn check(&mut self, call: &Call) -> Result<(), String>;
     /// Sends the call from the relayer's account; returns the transaction.
-    async fn submit(&mut self, call: &Call) -> Result<String, String>;
+    async fn submit(&mut self, call: &Call) -> Result<String, SendError>;
+}
+
+/// A call that was not carried out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendError {
+    /// The transaction was included in a ledger and failed there, so the
+    /// relayer paid for it. False when nothing was charged, or when it is
+    /// not known (no answer in time).
+    pub charged: bool,
+    pub why: String,
+}
+
+/// How long a note and a recipient are refused after a spend of theirs
+/// failed on the ledger at the relayer's cost.
+pub const HOLD: Duration = Duration::from_secs(3600);
+
+/// Entries kept at most. Each costs whoever caused it a failed transaction
+/// through the per-client limit, so this is far above honest use.
+const HELD_AT_MOST: usize = 50_000;
+
+/// Notes and recipients the relayer will not take for now.
+#[derive(Debug, Default)]
+pub struct Held {
+    until: Mutex<HashMap<String, Instant>>,
+}
+
+impl Held {
+    fn key_of(call: &Call) -> (String, Option<&str>) {
+        match call {
+            Call::Pay { nullifier, .. } => (hex::encode(nullifier), None),
+            Call::Redeem { nullifier, recipient, .. } => (hex::encode(nullifier), Some(recipient)),
+        }
+    }
+
+    /// Why this call is refused for now, if it is. `own` is the relayer's
+    /// account, which is every fee note's recipient and is never held.
+    fn refuses(&self, call: &Call, own: &str) -> Option<&'static str> {
+        let now = Instant::now();
+        let Ok(held) = self.until.lock() else { return None };
+        let live = |k: &str| held.get(k).is_some_and(|t| *t > now);
+        let (note, recipient) = Self::key_of(call);
+        if live(&note) {
+            return Some("a spend of this note failed on the ledger a short while ago; try another relayer, or this one in an hour");
+        }
+        match recipient {
+            Some(r) if r != own && live(r) => {
+                Some("a payment to this recipient failed on the ledger a short while ago; try another relayer, or this one in an hour")
+            }
+            _ => None,
+        }
+    }
+
+    fn hold(&self, call: &Call, own: &str) {
+        let now = Instant::now();
+        let Ok(mut held) = self.until.lock() else { return };
+        if held.len() >= HELD_AT_MOST {
+            held.retain(|_, t| *t > now);
+        }
+        if held.len() >= HELD_AT_MOST {
+            return;
+        }
+        let (note, recipient) = Self::key_of(call);
+        held.insert(note, now + HOLD);
+        if let Some(r) = recipient.filter(|r| *r != own) {
+            held.insert(r.to_string(), now + HOLD);
+        }
+    }
+
+    /// Sends a call, and holds its note and recipient if the relayer was
+    /// charged for a failure.
+    async fn submit<C: Chain>(&self, chain: &mut C, call: &Call, own: &str) -> Result<String, String> {
+        match chain.submit(call).await {
+            Ok(tx) => Ok(tx),
+            Err(e) => {
+                if e.charged {
+                    self.hold(call, own);
+                }
+                Err(e.why)
+            }
+        }
+    }
 }
 
 /// A refusal, said to the wallet as it is.
@@ -185,15 +275,18 @@ fn address(text: &str) -> Result<(), Refused> {
 }
 
 /// Takes a redemption: checked by the rules, then simulated, then sent.
-pub async fn relay_redeem<C: Chain>(rules: &Rules, chain: &mut C, r: &RedeemRequest) -> Outcome {
+pub async fn relay_redeem<C: Chain>(rules: &Rules, held: &Held, chain: &mut C, r: &RedeemRequest) -> Outcome {
     let call = match rules.redeem(r) {
         Ok(c) => c,
         Err(e) => return failed(None, e.0),
     };
+    if let Some(why) = held.refuses(&call, &rules.account) {
+        return failed(None, why.into());
+    }
     if let Err(e) = chain.check(&call).await {
         return failed(None, format!("the ledger would refuse this redemption: {e}"));
     }
-    match chain.submit(&call).await {
+    match held.submit(chain, &call, &rules.account).await {
         Ok(tx) => Outcome { tx: Some(tx), ..Outcome::default() },
         Err(e) => failed(None, format!("sending failed: {e}")),
     }
@@ -201,22 +294,27 @@ pub async fn relay_redeem<C: Chain>(rules: &Rules, chain: &mut C, r: &RedeemRequ
 
 /// Takes a payment and its fee note. Both are simulated before either is
 /// sent; the fee goes first, and the payment only once the fee has landed.
-pub async fn relay_pay<C: Chain>(rules: &Rules, chain: &mut C, r: &PayRequest) -> Outcome {
+pub async fn relay_pay<C: Chain>(rules: &Rules, held: &Held, chain: &mut C, r: &PayRequest) -> Outcome {
     let (fee, pay) = match rules.pay(r) {
         Ok(calls) => calls,
         Err(e) => return failed(None, e.0),
     };
+    for call in [&fee, &pay] {
+        if let Some(why) = held.refuses(call, &rules.account) {
+            return failed(None, why.into());
+        }
+    }
     if let Err(e) = chain.check(&fee).await {
         return failed(None, format!("the ledger would refuse the fee note: {e}"));
     }
     if let Err(e) = chain.check(&pay).await {
         return failed(None, format!("the ledger would refuse the payment: {e}"));
     }
-    let fee_tx = match chain.submit(&fee).await {
+    let fee_tx = match held.submit(chain, &fee, &rules.account).await {
         Ok(tx) => tx,
         Err(e) => return failed(None, format!("sending the fee note failed: {e}")),
     };
-    match chain.submit(&pay).await {
+    match held.submit(chain, &pay, &rules.account).await {
         Ok(tx) => Outcome { fee_tx: Some(fee_tx), tx: Some(tx), error: None },
         Err(e) => failed(Some(fee_tx), format!("the fee note landed but sending the payment failed: {e}")),
     }
@@ -258,6 +356,8 @@ mod tests {
         sent: Vec<Call>,
         refuse_check: Option<usize>,
         refuse_send: Option<usize>,
+        /// The refused send was included and failed, at the relayer's cost.
+        charged: bool,
     }
 
     impl Chain for Fake {
@@ -265,9 +365,13 @@ mod tests {
             self.checked.push(call.clone());
             if self.refuse_check == Some(self.checked.len()) { Err("proof does not verify".into()) } else { Ok(()) }
         }
-        async fn submit(&mut self, call: &Call) -> Result<String, String> {
+        async fn submit(&mut self, call: &Call) -> Result<String, SendError> {
             self.sent.push(call.clone());
-            if self.refuse_send == Some(self.sent.len()) { Err("timed out".into()) } else { Ok(format!("tx{}", self.sent.len())) }
+            if self.refuse_send == Some(self.sent.len()) {
+                Err(SendError { charged: self.charged, why: "timed out".into() })
+            } else {
+                Ok(format!("tx{}", self.sent.len()))
+            }
         }
     }
 
@@ -300,7 +404,7 @@ mod tests {
     #[test]
     fn a_redemption_that_pays_it_is_checked_then_sent() {
         let mut chain = Fake::default();
-        let out = run(relay_redeem(&rules(), &mut chain, &redeem(1_000_000, ME)));
+        let out = run(relay_redeem(&rules(), &Held::default(), &mut chain, &redeem(1_000_000, ME)));
         assert_eq!(out, Outcome { tx: Some("tx1".into()), ..Outcome::default() });
         assert_eq!(chain.checked, chain.sent);
     }
@@ -309,7 +413,7 @@ mod tests {
     fn a_redemption_that_does_not_pay_it_is_refused_before_the_ledger() {
         for r in [redeem(999_999, ME), redeem(1_000_000, OTHER), redeem(1_000_001, ME), redeem(10_000_000, ME)] {
             let mut chain = Fake::default();
-            let out = run(relay_redeem(&rules(), &mut chain, &r));
+            let out = run(relay_redeem(&rules(), &Held::default(), &mut chain, &r));
             assert!(out.error.is_some() && out.tx.is_none(), "{r:?}");
             assert!(chain.checked.is_empty() && chain.sent.is_empty());
         }
@@ -321,13 +425,13 @@ mod tests {
     #[test]
     fn a_spend_the_ledger_would_refuse_is_never_sent() {
         let mut chain = Fake { refuse_check: Some(1), ..Fake::default() };
-        let out = run(relay_redeem(&rules(), &mut chain, &redeem(1_000_000, ME)));
+        let out = run(relay_redeem(&rules(), &Held::default(), &mut chain, &redeem(1_000_000, ME)));
         assert!(out.error.unwrap().contains("would refuse"));
         assert!(chain.sent.is_empty());
 
         // A payment whose own proof fails sends not even the fee.
         let mut chain = Fake { refuse_check: Some(2), ..Fake::default() };
-        let out = run(relay_pay(&rules(), &mut chain, &pay()));
+        let out = run(relay_pay(&rules(), &Held::default(), &mut chain, &pay()));
         assert!(out.error.unwrap().contains("payment"));
         assert!(chain.sent.is_empty());
     }
@@ -335,7 +439,7 @@ mod tests {
     #[test]
     fn a_payment_sends_its_fee_note_first_whole_to_the_relayer() {
         let mut chain = Fake::default();
-        let out = run(relay_pay(&rules(), &mut chain, &pay()));
+        let out = run(relay_pay(&rules(), &Held::default(), &mut chain, &pay()));
         assert_eq!(out, Outcome { fee_tx: Some("tx1".into()), tx: Some("tx2".into()), error: None });
         match &chain.sent[0] {
             Call::Redeem { contract, recipient, fee, fee_to, .. } => {
@@ -349,9 +453,64 @@ mod tests {
     #[test]
     fn a_payment_that_fails_after_its_fee_says_the_fee_landed() {
         let mut chain = Fake { refuse_send: Some(2), ..Fake::default() };
-        let out = run(relay_pay(&rules(), &mut chain, &pay()));
+        let out = run(relay_pay(&rules(), &Held::default(), &mut chain, &pay()));
         assert_eq!(out.fee_tx.as_deref(), Some("tx1"));
         assert!(out.tx.is_none() && out.error.unwrap().contains("fee note landed"));
+    }
+
+    /// A redemption that passed the check and then failed on the ledger cost
+    /// the relayer a transaction and left the note unspent. Neither the note
+    /// nor the recipient is taken again for a while; anything else is.
+    #[test]
+    fn a_spend_that_failed_at_the_relayers_cost_is_not_taken_again() {
+        let held = Held::default();
+        let mut chain = Fake { refuse_send: Some(1), charged: true, ..Fake::default() };
+        let out = run(relay_redeem(&rules(), &held, &mut chain, &redeem(1_000_000, ME)));
+        assert!(out.error.is_some());
+
+        // The same note again, and another note to the same recipient.
+        let mut chain = Fake::default();
+        let out = run(relay_redeem(&rules(), &held, &mut chain, &redeem(1_000_000, ME)));
+        assert!(out.error.unwrap().contains("this note"));
+        let mut other_note = redeem(1_000_000, ME);
+        other_note.spend.nullifier = hex::encode([5; 32]);
+        let out = run(relay_redeem(&rules(), &held, &mut chain, &other_note));
+        assert!(out.error.unwrap().contains("this recipient"));
+        // The held note as a payment's note.
+        let out = run(relay_pay(&rules(), &held, &mut chain, &pay()));
+        assert!(out.error.unwrap().contains("this note"));
+        assert!(chain.checked.is_empty() && chain.sent.is_empty(), "refused before the ledger");
+
+        // Another note to another recipient is taken.
+        let mut fresh = other_note.clone();
+        fresh.recipient = ME.into();
+        let out = run(relay_redeem(&rules(), &held, &mut chain, &fresh));
+        assert_eq!(out.tx.as_deref(), Some("tx1"));
+    }
+
+    /// A send that failed without a charge (not accepted, or no answer)
+    /// holds nothing: the holder may try again.
+    #[test]
+    fn a_send_that_cost_nothing_holds_nothing() {
+        let held = Held::default();
+        let mut chain = Fake { refuse_send: Some(1), ..Fake::default() };
+        assert!(run(relay_redeem(&rules(), &held, &mut chain, &redeem(1_000_000, ME))).error.is_some());
+        let out = run(relay_redeem(&rules(), &held, &mut chain, &redeem(1_000_000, ME)));
+        assert_eq!(out.tx.as_deref(), Some("tx2"));
+    }
+
+    /// A fee note pays the relayer itself. Its failure holds the fee note,
+    /// never the relayer's own account as a recipient.
+    #[test]
+    fn a_failed_fee_note_does_not_hold_the_relayer_itself() {
+        let held = Held::default();
+        let mut chain = Fake { refuse_send: Some(1), charged: true, ..Fake::default() };
+        assert!(run(relay_pay(&rules(), &held, &mut chain, &pay())).error.is_some());
+        let mut next = pay();
+        next.fee_note.nullifier = hex::encode([6; 32]);
+        let mut chain = Fake::default();
+        let out = run(relay_pay(&rules(), &held, &mut chain, &next));
+        assert!(out.tx.is_some(), "{out:?}");
     }
 
     #[test]

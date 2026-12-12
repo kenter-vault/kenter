@@ -813,6 +813,12 @@ it away for 10 minutes, and at most 8 spends in flight at once. nginx gives
 proofs) and a 190-second read timeout, above the relayer's own 180 seconds.
 Both install scripts and `config/nginx-kenter-tunnler.conf` include it.
 
+Every spend is simulated before it is sent, so one that cannot land costs
+nothing. One that passes and then fails on the ledger (a recipient who drops
+their trustline in the same ledger, for one) costs the relayer about 0.01 XLM
+and leaves the note unspent. After that the relayer refuses that note and
+that recipient for an hour.
+
 ### Turn it off
 
 Delete the `KENTER_RELAYER_*` lines from `/etc/kenter-tunnler/env` and

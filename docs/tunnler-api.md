@@ -400,6 +400,7 @@ Possible errors: `target not connected`, `target is busy`,
 
 | Relayed spends per client IP | 30 per 600 s | Then `429` for 600 s; asking `GET /relayer` is not counted |
 | Relayed spends in flight | 8 | A further one gets `503` |
+| After a relayed spend fails on the ledger | 1 hour | That note and that recipient get `422` from this relayer; the relayer paid for the failed transaction |
 | Relayed spend | 180 s | Given up; anything sent may still land |
 
 nginx adds its own limits in front: 5 WebSocket connections per IP on
