@@ -18,7 +18,7 @@ It must not hold real value as it stands:
 | `contract/` | The contract: `deposit`, `pay`, `redeem`, the tree, the life of a root. |
 | `contract/src/note.rs` | Every hash of the mode outside the circuit. |
 | `notes/` | `kenter-notes`, a command-line stand-in for the wallet: keys, commitments, tree paths, signatures, prover inputs. |
-| `scripts/` | Build the verifier, regenerate test proofs, deploy and run on testnet. |
+| `scripts/` | Build the verifier, regenerate test proofs, deploy and run on testnet, check a deployment against this circuit (`check-deployed.sh`). |
 | `../../circuits/kenter_note/` | The Noir circuit. |
 | `../../circuits/*.sh` | Install the pinned toolchain, build the circuit at a tree depth, prove. |
 
