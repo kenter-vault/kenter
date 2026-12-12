@@ -392,7 +392,8 @@ mod chain {
     /// What it serves is checked against the ledger by the sync, so the
     /// mirror need not be trusted. It is reached over https unless it runs
     /// on this computer, as a relayer is: over plain http anyone on the
-    /// path could see which contract the wallet follows.
+    /// path could see which contract the wallet follows. A redirect is not
+    /// followed: it could lead off https.
     pub struct HttpMirror {
         base: String,
         http: reqwest::Client,
@@ -405,6 +406,7 @@ mod chain {
             crate::relayer::accept_url(base).map_err(|e| e.replace("a relayer", "a mirror"))?;
             let http = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| e.to_string())?;
             Ok(HttpMirror { base: base.to_string(), http })
@@ -415,7 +417,7 @@ mod chain {
         async fn chunk(&self, contract: &str, kind: kenter_wallet::private_mirror::Kind, index: u64) -> Option<Vec<u8>> {
             use kenter_wallet::private_mirror::{chunk_path, CHUNK};
             let url = format!("{}/{}", self.base, chunk_path(contract, kind, index));
-            let answer = self.http.get(url).send().await.ok()?;
+            let mut answer = self.http.get(url).send().await.ok()?;
             if !answer.status().is_success() {
                 return None;
             }
@@ -423,8 +425,15 @@ mod chain {
             if answer.content_length().is_some_and(|n| n > CHUNK * 32) {
                 return None;
             }
-            let bytes = answer.bytes().await.ok()?;
-            (bytes.len() as u64 <= CHUNK * 32).then(|| bytes.to_vec())
+            // Read in pieces, so a body with no stated length stops here too.
+            let mut bytes = Vec::new();
+            while let Some(piece) = answer.chunk().await.ok()? {
+                if (bytes.len() + piece.len()) as u64 > CHUNK * 32 {
+                    return None;
+                }
+                bytes.extend_from_slice(&piece);
+            }
+            Some(bytes)
         }
     }
 

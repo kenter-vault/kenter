@@ -264,7 +264,10 @@ pub fn watch_request(
                     .await
                     .map_err(|e| e.to_string())?;
                 let target = target_of(entry)?;
-                private_files::refresh_from(&mut store, &copy, &target).await.map_err(|e| e.to_string())?;
+                // Not while a job is writing the records; the next look will.
+                if let Ok(_records) = RECORDS.try_lock() {
+                    private_files::refresh_from(&mut store, &copy, &target).await.map_err(|e| e.to_string())?;
+                }
                 paid += asked
                     .iter()
                     .filter(|(e, c)| e.contract == entry.contract && notes::position_in(&copy.cache, c).is_some())
@@ -342,7 +345,10 @@ pub async fn check_request(creds: kenter_wallet::StoreCredentials, text: &str) -
         let copy = private_wallet::copy_of(&client, &dir, e.contract, Some(expected), private_wallet::RECENT)
             .await
             .map_err(|err| err.to_string())?;
-        private_files::refresh_from(&mut store, &copy, &target_of(e)?).await.map_err(|err| err.to_string())?;
+        // Not while a job is writing the records.
+        if let Ok(_records) = RECORDS.try_lock() {
+            private_files::refresh_from(&mut store, &copy, &target_of(e)?).await.map_err(|err| err.to_string())?;
+        }
         caches.push((e.contract.to_string(), copy.cache));
     }
     let held = notes::PrivateStore::notes(&store).await.map_err(|e| e.to_string())?;

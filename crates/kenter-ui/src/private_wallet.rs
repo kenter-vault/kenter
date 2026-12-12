@@ -378,10 +378,28 @@ pub const RECENT: Option<std::time::Duration> = Some(std::time::Duration::from_s
 /// `KENTER_PRIVATE_MIRROR` names one. Experimental: what a mirror serves is
 /// checked against the ledger like anything else, and without the setting
 /// everything is read from the ledger.
+///
+/// A mirror that served something wrong is not asked again while the app
+/// runs: asked again at each reading, it would cost a failed attempt each
+/// time.
 pub fn mirror() -> Option<kenter_client::private::HttpMirror> {
+    use std::sync::atomic::Ordering;
+    if MIRROR_OFF.load(Ordering::Relaxed) {
+        return None;
+    }
     let url = std::env::var("KENTER_PRIVATE_MIRROR").ok()?;
-    kenter_client::private::HttpMirror::new(&url).ok()
+    match kenter_client::private::HttpMirror::new(&url) {
+        Ok(m) => Some(m),
+        Err(why) => {
+            if !MIRROR_OFF.swap(true, Ordering::Relaxed) {
+                eprintln!("KENTER_PRIVATE_MIRROR is not used: {why}");
+            }
+            None
+        }
+    }
 }
+
+static MIRROR_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// [`private_files::tree_for_use`], through the mirror when there is one.
 pub async fn copy_of(
@@ -394,7 +412,11 @@ pub async fn copy_of(
     match mirror() {
         Some(m) => {
             let source = kenter_wallet::private_mirror::Mirrored::new(client, &m);
-            private_files::tree_for_use(&source, dir, contract, expected, recent).await
+            let copy = private_files::tree_for_use(&source, dir, contract, expected, recent).await;
+            if source.set_aside() && !MIRROR_OFF.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("the mirror in KENTER_PRIVATE_MIRROR served something wrong and is not used again");
+            }
+            copy
         }
         None => private_files::tree_for_use(client, dir, contract, expected, recent).await,
     }

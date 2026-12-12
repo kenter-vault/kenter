@@ -25,8 +25,11 @@
 //! **Use.** [`Mirrored`] wraps the ledger reader. Bulk reads are served from
 //! chunks where a chunk has the entries, and from the ledger where it does
 //! not: a mirror that is behind costs only the difference. If a sync fails a
-//! check, the sync tells its source ([`PrivateChain::bulk_failed`]) and the
-//! second attempt, from nothing, reads the ledger alone.
+//! check, the sync tells its source ([`PrivateChain::bulk_failed`]) and
+//! reads again from the ledger alone: first only what its copy lacks, and
+//! from nothing if that fails too. A mirror set aside ([`Mirrored::set_aside`])
+//! should stay aside: one made anew for the next reading would cost a
+//! failed attempt every time.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -166,9 +169,10 @@ impl<C: PrivateChain, M: ChunkSource> PrivateChain for Mirrored<'_, C, M> {
         self.chain.root_is_known(contract, root).await
     }
 
-    fn bulk_failed(&self) {
-        self.off.set(true);
+    fn bulk_failed(&self) -> bool {
+        let was_on = !self.off.replace(true);
         self.held.borrow_mut().clear();
+        was_on
     }
 }
 
@@ -384,6 +388,28 @@ mod tests {
             assert_eq!(ledger.asked(), (N as u64, S as u64));
             let _ = std::fs::remove_dir_all(&mirror.0);
         }
+    }
+
+    /// A wallet with a good copy and a wrong mirror reads from the ledger
+    /// only what is new, not the whole tree again.
+    #[test]
+    fn a_wrong_mirror_does_not_cost_the_copy_the_wallet_has() {
+        let before = Ledger::with(N, S);
+        let mut cache = synced(&before);
+        let ledger = Ledger::with(N + 1, S + 1);
+        let mirror = mirror_of("garbage", &ledger, N as usize + 1, S as usize + 1);
+        for kind in [Kind::Leaves, Kind::Spent] {
+            let index = if kind == Kind::Leaves { N as u64 / CHUNK } else { S as u64 / CHUNK };
+            let path = mirror.0.join(chunk_path(POOL, kind, index));
+            let wrong: Vec<u8> = std::fs::read(&path).unwrap().iter().map(|b| !b).collect();
+            std::fs::write(&path, wrong).unwrap();
+        }
+        let source = Mirrored::new(&ledger, &mirror);
+        run(sync(&source, &mut cache)).unwrap();
+        assert!(source.set_aside());
+        assert_eq!(ledger.asked(), (1, 1));
+        assert_eq!(cache, synced(&Ledger::with(N + 1, S + 1)));
+        let _ = std::fs::remove_dir_all(&mirror.0);
     }
 
     #[test]
