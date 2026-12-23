@@ -34,10 +34,9 @@ onMounted(async () => {
   const group = new THREE.Group() // the thing we tilt with the mouse
   scene.add(group)
 
-  const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-
   let mixer = null
   let actions = []
+  let span = 0 // length of the longest clip: the shared timeline
   let progress = 0 // 0 = closed, 1 = open
   let target = 0
   let tiltX = 0, tiltY = 0, tTiltX = 0, tTiltY = 0
@@ -64,19 +63,29 @@ onMounted(async () => {
     camera.position.set(0, 0, dist * 1.8)
     camera.lookAt(0, 0, 0)
 
-    // All four per-part clips on one mixer, scrubbed together off `progress`.
+    // All four per-part clips on one mixer, on one shared timeline: the clips
+    // have different lengths (the stud's ends halfway), and each keeps its own
+    // timing within the longest. Played once and held at the end, so a clip
+    // at its last frame stays there instead of wrapping back to the first.
     mixer = new THREE.AnimationMixer(model)
     actions = gltf.animations.map((clip) => {
       const a = mixer.clipAction(clip)
+      a.setLoop(THREE.LoopOnce, 1)
+      a.clampWhenFinished = true
       a.play()
       a.paused = true
       return { a, dur: clip.duration }
     })
+    span = Math.max(0, ...actions.map((x) => x.dur))
     scrub(0)
   })
 
   function scrub(p) {
-    for (const { a, dur } of actions) a.time = p * dur
+    const t = p * span
+    for (const { a, dur } of actions) {
+      a.enabled = true
+      a.time = Math.min(t, dur)
+    }
     if (mixer) mixer.update(0)
   }
 
@@ -86,7 +95,7 @@ onMounted(async () => {
     const r = el.getBoundingClientRect()
     const nx = ((e.clientX - r.left) / r.width) * 2 - 1
     const ny = ((e.clientY - r.top) / r.height) * 2 - 1
-    const max = reduce ? 0 : 0.28
+    const max = 0.28
     tTiltY = nx * max
     tTiltX = -ny * max
   }
@@ -108,7 +117,7 @@ onMounted(async () => {
     raf = requestAnimationFrame(tick)
     const dt = Math.min(0.05, (now - last) / 1000)
     last = now
-    const op = reduce ? 1 : Math.min(1, dt * 4) // open/close easing (instant if reduced-motion)
+    const op = Math.min(1, dt * 4) // open/close easing
     progress += (target - progress) * op
     if (Math.abs(target - progress) < 0.001) progress = target
     scrub(progress)
