@@ -51,4 +51,6 @@ tracing = { workspace = true }
 hex = { workspace = true }
 
 [dev-dependencies]
+# BIP340 verification for the on-card soundness tests.
+k256 = { version = "0.14", features = ["schnorr"] }
 tracing-subscriber = { workspace = true }
