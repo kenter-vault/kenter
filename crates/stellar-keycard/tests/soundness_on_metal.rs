@@ -595,3 +595,25 @@ fn the_card_rng_is_not_broken_on_metal() {
     assert!((150.0..380.0).contains(&chi), "byte chi-square {chi}");
     assert!(runs_z.abs() < 5.0, "runs z {runs_z}");
 }
+
+/// Time of one Ed25519 public key and one signature, at the Stellar account path.
+#[test]
+#[ignore = "needs a fork Keycard on a PC/SC reader"]
+fn ed25519_timing_on_metal() {
+    let mut t = connect();
+    let mut sc = session(&mut t);
+    let path = path_bytes(&[HARDENED | 44, HARDENED | 148, HARDENED]);
+    let mut data = [7u8; 32].to_vec();
+    data.extend_from_slice(&path);
+    let n = 20;
+    let time = |sc: &mut SecureChannelV2<'_, Transport>, p2: u8, ins: u8, body: &[u8], p1: u8| {
+        let start = std::time::Instant::now();
+        for _ in 0..n {
+            sc.send(0x80, ins, p1, p2, body).expect("command");
+        }
+        start.elapsed().as_secs_f64() * 1000.0 / n as f64
+    };
+    let export = time(&mut sc, EXPORT_P2_ED25519_PUBLIC, INS_EXPORT_KEY, &path, 0x00);
+    let sign = time(&mut sc, SIGN_P2_ED25519, INS_SIGN, &data, SIGN_P1_DERIVE);
+    eprintln!("Ed25519 at m/44'/148'/0': public key {export:.0} ms, signature {sign:.0} ms (mean of {n})");
+}
