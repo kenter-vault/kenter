@@ -33,8 +33,8 @@
 #   KENTER_WSL_USER      and the user to run as there (default: WSL's own
 #                        defaults). Unused on Linux.
 #
-# Testnet only: the network is fixed below, and the toolchain the verifier
-# pins must not hold real value (circuits/noir-toolchain).
+# Testnet only: the network is fixed below, and the verifier release it
+# deploys has not been audited (README.md).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -182,7 +182,7 @@ deploy)
   [ -f "$WASM" ] || { echo "build the contract first: stellar contract build --package kenter-private" >&2; exit 1; }
   say "verifier"
   VERIFIER=$(stellar contract deploy --wasm target/verifier.wasm --source "$SOURCE" "${NET[@]}" \
-    -- --vk_bytes-file-path "$CIRCUITS/target/d$DEPTH/vk" | tr -d '\r')
+    -- --vk_bytes-file-path "$CIRCUITS/target/d$DEPTH/vk" --flavour 1 | tr -d '\r')
   echo "$VERIFIER"
   say "contract ($ASSET, denomination $DENOMINATION, depth $DEPTH)"
   SAC=$(asset_id)
@@ -280,6 +280,11 @@ key)
     | tr -d '\r"' | python3 -c "import sys,hashlib; print(hashlib.sha256(bytes.fromhex(sys.stdin.read().strip())).hexdigest())")
   if [ "$got" = "$want" ]; then echo "ok    the verifier $VERIFIER holds the fixtures' key"
   else echo "FAIL  the verifier's key is $got, the fixtures' is $want" >&2; exit 1; fi
+  # Both flavours share one key, so the key alone does not show that proofs
+  # must hide the witness.
+  flavour=$(stellar contract invoke --id "$VERIFIER" --source "$SOURCE" "${NET[@]}" --send no -- flavour 2>/dev/null | tr -d '\r"')
+  if [ "$flavour" = "1" ]; then echo "ok    the verifier takes only zero-knowledge proofs"
+  else echo "FAIL  the verifier's flavour is ${flavour:-unreadable}, not 1 (zero-knowledge)" >&2; exit 1; fi
   if view config | grep -q "\"$VERIFIER\""; then echo "ok    the contract uses that verifier"
   else echo "FAIL  the contract does not name that verifier" >&2; exit 1; fi
   ;;

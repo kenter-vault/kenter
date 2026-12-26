@@ -5,16 +5,18 @@ Makes the zero-knowledge proof that spends a private-mode note
 program: `kenter prove-spend`, and the `SpendProver` port in `kenter-wallet`.
 
 **Testnet only**, like the contract: the proving system version it carries
-is the one the testnet verifier pins.
+is the one the testnet verifier pins (Barretenberg 6.1.0, Noir 1.0.0), and
+that verifier release has not been audited. Proofs are of the
+zero-knowledge flavour.
 
 ## What is inside
 
 | Piece | From | Pinned by |
 |---|---|---|
 | The circuit, at depth 32 | `circuits/compiled/kenter_note_d32.json` in this repository | SHA-256 |
-| The prover: Barretenberg's WebAssembly build | the `@aztec/bb.js` 0.87.0 npm package | SHA-256 of the package and of the file |
+| The prover: Barretenberg's WebAssembly build (threads) | Barretenberg's v6.1.0 release on GitHub | SHA-256 of the release archive and of the file |
 | The reference string: 65,537 points and one more | Aztec's server | SHA-256, and a test (below) |
-| Witness generation: Noir's `acvm`, `bn254_blackbox_solver`, `noirc_abi` | Noir's repository at v1.0.0-beta.9 | commit |
+| Witness generation: Noir's `acvm`, `bn254_blackbox_solver`, `noirc_abi` | Noir's repository at v1.0.0 | commit |
 | wasmtime 36, to run the prover | crates.io | `Cargo.lock` |
 
 The pins are in `pins.txt`. `fetch.sh` downloads the pieces that are not in
@@ -42,16 +44,19 @@ checks the downloaded files by hash, but of Noir's source it sees only the
 commit that `fetch.sh` recorded, so edits made under `fetched/noir`
 afterwards are not noticed; hence the fresh fetch.
 
-The `@aztec/bb.js` package is checked twice: against the SHA-256 first
-downloaded (`BBJS_TGZ_SHA`) and against npm's own published integrity value
-(`BBJS_NPM_INTEGRITY`), which anyone can read from the registry.
+The release archive's pinned SHA-256 (`BB_WASM_TGZ_SHA`) is the digest
+GitHub publishes for that asset, which anyone can read from the release.
 
 This crate is its own workspace, so the rest of the repository builds and
 tests without `fetch.sh` having been run.
 
-The tests prove the three spends in the contract's fixtures and require the
-very bytes stored there, which the contract's own tests check against the
-real verifier. They also check the reference string without trusting where
+The tests prove the three spends in the contract's fixtures and check each
+proof with Barretenberg's own verifier and the fixtures' key, and that the
+public values are the scenario's. Zero-knowledge proofs are randomised, so
+they cannot be compared byte for byte with the stored ones. The ledger's
+verifier is checked against this prover by making the contract's fixtures
+with it (`KENTER_PROVER="bash scripts/prove-with-wallet.sh"
+scripts/make-fixtures.sh`) and running the contract's tests. They also check the reference string without trusting where
 it came from: its second-group point must be the one written into the verifier's
 source, and one pairing equation over a random combination of all 65,537
 points shows they are the powers that go with it.
@@ -74,9 +79,9 @@ about 150 MiB of it.
 
 ## Measured
 
-Windows, 8 threads available: a whole run takes 2.5 seconds on 8 threads
-and 5.8 on one, and peaks at 236 MB. The program is 50 MB, most of it the
-compiled prover.
+Windows, 8 threads available: a whole run takes 5.3 seconds on 8 threads
+and 17.4 on one, and peaks at about 215 MB. The program is 72 MB, most of
+it the compiled prover.
 
 ## Changing the circuit or the toolchain
 

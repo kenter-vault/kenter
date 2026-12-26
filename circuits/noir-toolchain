@@ -3,10 +3,10 @@
 # not match. Plain KEY=value so bash can source it.
 #
 # These are the versions the Soroban verifier (NethermindEth/
-# rs-soroban-ultrahonk at 2d7e5f4) pins, with the hashes that project pins.
-# TESTNET ONLY: this toolchain predates a critical proof-forgery fix in Noir
-# and must not be used for anything holding value.
-NOIR_VERSION=1.0.0-beta.9
-NOIR_SHA256_LINUX_X64=4cf8114deb1f99bfeca415974a7e504ce2d773c483bc16e92f69af01ba94707d
-BB_VERSION=0.87.0
-BB_SHA256_LINUX_X64=829b714287085ff4562ba2c64f9c8128463650d833bdd1db5d5a33471dcd67cb
+# rs-soroban-ultrahonk, ultrahonk_soroban_verifier 0.2.0-beta.1, commit f5b60dd)
+# pins, with the hashes that project pins. Proofs use its zero-knowledge
+# Keccak flavour (bb -t evm).
+NOIR_VERSION=1.0.0
+NOIR_SHA256_LINUX_X64=a62f5b44a6db8ca8f0c20f841aa788ea56776e5aaf2ebd672c02dcf397901264
+BB_VERSION=6.1.0
+BB_SHA256_LINUX_X64=6146d8a9fbe15f6b200397bddd29dde4dc154ae9736be7a4040fb0783ada5ceb

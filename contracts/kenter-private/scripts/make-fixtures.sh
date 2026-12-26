@@ -16,8 +16,9 @@
 #               redeem    C -> RECIPIENT, with a fee to FEE_TO
 #
 # Keys and blinds come from fixed seeds and signatures are deterministic, so
-# the inputs are the same on every run, and so are the proofs: this kind
-# of proof has no randomness in it.
+# the inputs and public values are the same on every run. The proofs are
+# not: a zero-knowledge proof is randomised, so each run writes different
+# proof bytes for the same statement.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 CIRCUITS=../../circuits
@@ -50,9 +51,10 @@ spend() {
     "$CIRCUITS/prove.sh" "$DEPTH" "$W/$1.toml" "$W/$1"
   fi
   cp "$W/$1/proof" "$OUT/$1.proof"
-  # The inputs too: crates/kenter-prover's tests prove them again and must
-  # get the same proof. They hold the fixture keys' secrets, which are not
-  # secret: they come from the fixed seeds above.
+  # The inputs too: crates/kenter-prover's tests prove them again and check
+  # that the proof verifies with the same public values. They hold the
+  # fixture keys' secrets, which are not secret: they come from the fixed
+  # seeds above.
   cp "$W/$1.toml" "$OUT/$1.toml"
   echo "$1_root = $(sed -n 's/^root //p' "$W/$1.out")"
   echo "$1_nullifier = $(sed -n 's/^nullifier //p' "$W/$1.out")"

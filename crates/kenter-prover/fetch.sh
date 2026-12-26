@@ -2,12 +2,11 @@
 # Fetches what kenter-prover is built from and is not kept in this
 # repository, into crates/kenter-prover/fetched/. Every piece is pinned
 # below and checked; a piece that does not match is deleted and the script
-# fails. Needs git, curl, tar, sha256sum, openssl and base64. Works in Git
-# Bash on Windows.
+# fails. Needs git, curl, tar and sha256sum. Works in Git Bash on Windows.
 #
 #   noir/                          Noir's source at one commit, for the three
 #                                  crates that work out a circuit's witness
-#   barretenberg-threads.wasm.gz   the prover, from the @aztec/bb.js package
+#   barretenberg-threads.wasm      the prover, from Barretenberg's release
 #   bn254_g1.dat, bn254_g2.dat     the reference string
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -32,15 +31,14 @@ if [ "$(cat "$OUT/noir/.kenter-commit" 2>/dev/null)" != "$NOIR_COMMIT" ]; then
   echo "$NOIR_COMMIT" > "$OUT/noir/.kenter-commit"
 fi
 
-if [ ! -f "$OUT/barretenberg-threads.wasm.gz" ]; then
-  curl -fsSL -o "$OUT/bbjs.tgz" "https://registry.npmjs.org/@aztec/bb.js/-/bb.js-$BBJS.tgz"
-  check "$OUT/bbjs.tgz" "$BBJS_TGZ_SHA"
-  got="sha512-$(openssl dgst -sha512 -binary "$OUT/bbjs.tgz" | base64 | tr -d '\n')"
-  [ "$got" = "$BBJS_NPM_INTEGRITY" ] || { echo "bb.js is not the package npm publishes as $BBJS; deleted" >&2; rm -f "$OUT/bbjs.tgz"; exit 1; }
-  tar -xzf "$OUT/bbjs.tgz" -C "$OUT" --strip-components=4 package/dest/node/barretenberg_wasm/barretenberg-threads.wasm.gz
-  rm -f "$OUT/bbjs.tgz"
+if [ ! -f "$OUT/barretenberg-threads.wasm" ]; then
+  curl -fsSL -o "$OUT/bbwasm.tgz" "https://github.com/AztecProtocol/aztec-packages/releases/download/v$BB_VERSION/barretenberg-threads-wasm.tar.gz"
+  check "$OUT/bbwasm.tgz" "$BB_WASM_TGZ_SHA"
+  tar -xzf "$OUT/bbwasm.tgz" -C "$OUT" barretenberg.wasm
+  mv "$OUT/barretenberg.wasm" "$OUT/barretenberg-threads.wasm"
+  rm -f "$OUT/bbwasm.tgz"
 fi
-check "$OUT/barretenberg-threads.wasm.gz" "$WASM_SHA"
+check "$OUT/barretenberg-threads.wasm" "$WASM_SHA"
 
 [ -f "$OUT/bn254_g1.dat" ] || curl -fsSL -r 0-$((G1_POINTS * 64 - 1)) -o "$OUT/bn254_g1.dat" https://crs.aztec.network/g1.dat
 check "$OUT/bn254_g1.dat" "$G1_SHA"

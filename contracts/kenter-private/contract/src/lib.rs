@@ -25,8 +25,9 @@
 //! or restore them. Doing it here would put the bill, which is large for
 //! the code, on whichever user happened to call next.
 //!
-//! TESTNET ONLY as it stands: the verifier this is built against accepts the
-//! non-private proof flavour, from a toolchain with a known forgery bug.
+//! TESTNET ONLY as it stands: the verifier release it is deployed with (the
+//! zero-knowledge flavour of ultrahonk_soroban_verifier 0.2.0-beta.1) has
+//! not been externally audited.
 #![no_std]
 
 pub mod note;

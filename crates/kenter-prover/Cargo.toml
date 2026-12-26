@@ -24,6 +24,8 @@ acvm = { path = "fetched/noir/acvm-repo/acvm" }
 bn254_blackbox_solver = { path = "fetched/noir/acvm-repo/bn254_blackbox_solver" }
 noirc_abi = { path = "fetched/noir/tooling/noirc_abi" }
 flate2 = "1"
+# Barretenberg takes its commands and answers in msgpack.
+rmpv = "1"
 base64 = "0.22"
 serde_json = "1"
 getrandom = "0.2"
@@ -31,7 +33,6 @@ zeroize = "1"
 
 [build-dependencies]
 wasmtime = { version = "36", default-features = false, features = ["cranelift", "runtime", "threads", "std", "parallel-compilation"] }
-flate2 = "1"
 sha2 = "0.10"
 
 [dev-dependencies]

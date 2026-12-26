@@ -3,12 +3,12 @@
 # commit: NethermindEth/rs-soroban-ultrahonk, the revision the contract's
 # tests run against. Writes target/verifier.wasm.
 #
-# The verifier is deployed once per circuit, with that circuit's key as its
-# constructor argument. It is not Kenter code and is not modified.
+# The verifier is deployed once per circuit, with that circuit's key and the
+# zero-knowledge flavour (1) as its constructor arguments. It is not Kenter code and is not modified.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 REPO=https://github.com/NethermindEth/rs-soroban-ultrahonk
-REV=2d7e5f4acea785f819079baf551188fb0aff2e90
+REV=f5b60dde0eee88506598aaea8b5a2881d6666129
 SRC=target/verifier-src
 if [ ! -d "$SRC/.git" ]; then
   mkdir -p target

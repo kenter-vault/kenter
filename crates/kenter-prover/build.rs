@@ -2,7 +2,6 @@
 //! wasm for the target so the program does not carry a compiler.
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
 
 include!("src/config.rs");
@@ -12,10 +11,11 @@ fn main() {
     let here = Path::new(&here);
     let out = std::env::var("OUT_DIR").unwrap();
     let target = std::env::var("TARGET").unwrap();
-    for f in ["pins.txt", "fetched/barretenberg-threads.wasm.gz", "fetched/bn254_g1.dat", "fetched/bn254_g2.dat", "src/config.rs"] {
+    for f in ["pins.txt", "fetched/barretenberg-threads.wasm", "fetched/bn254_g1.dat", "fetched/bn254_g2.dat", "src/config.rs"] {
         println!("cargo:rerun-if-changed={f}");
     }
     println!("cargo:rerun-if-changed=../../circuits/compiled/kenter_note_d32.json");
+    println!("cargo:rerun-if-changed=../../circuits/compiled/kenter_note_d32.vk");
     println!("cargo:rustc-env=KENTER_PROVER_TARGET={target}");
 
     let pins: HashMap<String, String> = std::fs::read_to_string(here.join("pins.txt"))
@@ -40,10 +40,8 @@ fn main() {
     assert_eq!(g1.len(), pins["G1_POINTS"].parse::<usize>().unwrap() * 64);
     pinned(&here.join("fetched/bn254_g2.dat"), "G2_SHA");
     pinned(&here.join("../../circuits/compiled/kenter_note_d32.json"), "CIRCUIT_SHA");
-    let gz = pinned(&here.join("fetched/barretenberg-threads.wasm.gz"), "WASM_SHA");
-
-    let mut wasm = Vec::new();
-    flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut wasm).expect("gzip");
+    pinned(&here.join("../../circuits/compiled/kenter_note_d32.vk"), "VK_SHA");
+    let wasm = pinned(&here.join("fetched/barretenberg-threads.wasm"), "WASM_SHA");
     let engine = wasmtime::Engine::new(&engine_config(&target)).expect("engine");
     let compiled = engine.precompile_module(&wasm).expect("compile the prover's wasm");
     std::fs::write(Path::new(&out).join("prover.cwasm"), compiled).unwrap();

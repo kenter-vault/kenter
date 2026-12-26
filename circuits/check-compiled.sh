@@ -7,8 +7,10 @@
 # Builds the circuit at depth 32 with the pinned toolchain and compares:
 #   - its bytecode and ABI with circuits/compiled/kenter_note_d32.json,
 #     which is what crates/kenter-prover proves with;
-#   - its verification key with contracts/kenter-private/contract/tests/fixtures/vk,
-#     and with any further key files named, such as one read back from a
+#   - its verification key with circuits/compiled/kenter_note_d32.vk (the key
+#     crates/kenter-prover carries), with
+#     contracts/kenter-private/contract/tests/fixtures/vk, and with any further
+#     key files named, such as one read back from a
 #     deployed verifier.
 # The rest of the compiled file (paths, debug data) depends on where it was
 # built and is not compared. A deployed verifier is checked against the
@@ -31,7 +33,7 @@ for name in bytecode abi; do
   a=$(part "$BUILT/target/kenter_note.json" "$name"); b=$(part "$HERE/compiled/kenter_note_d32.json" "$name")
   if [ "$a" = "$b" ]; then echo "ok    $name matches the source"; else echo "FAIL  $name differs from what the source compiles to"; fail=1; fi
 done
-for vk in "$HERE/../contracts/kenter-private/contract/tests/fixtures/vk" "$@"; do
+for vk in "$HERE/compiled/kenter_note_d32.vk" "$HERE/../contracts/kenter-private/contract/tests/fixtures/vk" "$@"; do
   if cmp -s "$BUILT/vk" "$vk"; then echo "ok    key matches: $vk"; else echo "FAIL  key differs: $vk"; fail=1; fi
 done
 exit $fail

@@ -45,8 +45,8 @@ pub const REQUEST_LIMIT: Duration = Duration::from_secs(180);
 /// a send; past this the relayer answers "busy" at once rather than queue.
 pub const IN_FLIGHT: usize = 8;
 
-/// The largest request body. A payment carries two proofs of 14,592 bytes,
-/// sent as hex: about 60 KB. The relay's nginx allows `/relayer` the same.
+/// The largest request body. A payment carries two proofs of 8,768 bytes,
+/// sent as hex: about 36 KB. The relay's nginx allows `/relayer` the same.
 pub const MAX_BODY: usize = 128 * 1024;
 
 /// How often the balance is looked at without a spend to prompt it.

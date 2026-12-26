@@ -1,7 +1,7 @@
 //! Makes the proof that spends a private-mode note.
 //!
-//! The prover is Barretenberg's WebAssembly build, the file Aztec ships in
-//! `@aztec/bb.js`, run here by wasmtime. The witness is worked out by Noir's
+//! The prover is Barretenberg's WebAssembly build, the threads build Aztec
+//! publishes with each Barretenberg release, run here by wasmtime. The witness is worked out by Noir's
 //! own crates. The circuit, the prover and the reference string are all
 //! part of this program: `build.rs` checks each against `pins.txt` and
 //! compiles the prover, so nothing is read from disk or fetched when
@@ -23,6 +23,7 @@
 use std::io::Read;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
+use rmpv::Value;
 use wasmtime::{Engine, Instance, Linker, MemoryType, Module, SharedMemory, Store, Val};
 use zeroize::Zeroize;
 
@@ -32,6 +33,8 @@ include!("config.rs");
 pub const EXIT_FAILED: i32 = 12;
 
 const CIRCUIT: &str = include_str!("../../../circuits/compiled/kenter_note_d32.json");
+/// The circuit's verification key, as `bb write_vk` writes it.
+const VK: &[u8] = include_bytes!("../../../circuits/compiled/kenter_note_d32.vk");
 const G1: &[u8] = include_bytes!("../fetched/bn254_g1.dat");
 const G2: &[u8] = include_bytes!("../fetched/bn254_g2.dat");
 const PROVER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prover.cwasm"));
@@ -39,6 +42,8 @@ const PROVER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prover.cwasm"));
 /// The most memory the prover may take: 1 GiB, in 64 KiB pages. A proof of
 /// this circuit uses about 150 MiB.
 const MAX_PAGES: u64 = 16_384;
+/// The least it starts with: the wasm asks for at least 38 pages.
+const MIN_PAGES: u32 = 64;
 
 /// A proof and the public values it is about, as the contract takes them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,16 +98,41 @@ pub fn prove(inputs_toml: &str, threads: Option<u32>) -> Result<Proof, Error> {
     witness.zeroize();
     let out = out?;
 
-    // The output is a count of bytes, the public inputs, then the proof.
-    let body = out.get(4..).ok_or_else(|| failed("no output"))?;
-    if body.len() < public * 32 || u32::from_be_bytes(out[..4].try_into().unwrap()) as usize != body.len() {
-        return Err(failed("output of an unexpected shape"));
+    let fields = |name: &str| -> Result<Vec<[u8; 32]>, Error> {
+        field(&out, name)
+            .and_then(Value::as_array)
+            .ok_or_else(|| failed(format!("output without {name}")))?
+            .iter()
+            .map(|v| v.as_slice().and_then(|b| <[u8; 32]>::try_from(b).ok()).ok_or_else(|| failed(format!("{name}: not 32-byte values"))))
+            .collect()
+    };
+    let public_inputs = fields("public_inputs")?;
+    if public_inputs.len() != public {
+        return Err(failed(format!("{} public values, the circuit has {public}", public_inputs.len())));
     }
-    let (inputs, proof) = body.split_at(public * 32);
-    Ok(Proof {
-        proof: proof.to_vec(),
-        public_inputs: inputs.chunks(32).map(|c| c.try_into().unwrap()).collect(),
-    })
+    Ok(Proof { proof: fields("proof")?.concat(), public_inputs })
+}
+
+/// The value under `name` in a msgpack map.
+fn field<'a>(map: &'a Value, name: &str) -> Option<&'a Value> {
+    map.as_map()?.iter().find(|(k, _)| k.as_str() == Some(name)).map(|(_, v)| v)
+}
+
+/// Zeroes every byte string inside a msgpack value.
+fn wipe(v: &mut Value) {
+    match v {
+        Value::Binary(b) => b.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(wipe),
+        Value::Map(entries) => entries.iter_mut().for_each(|(k, v)| {
+            wipe(k);
+            wipe(v)
+        }),
+        _ => {}
+    }
+}
+
+fn map(entries: Vec<(&str, Value)>) -> Value {
+    Value::Map(entries.into_iter().map(|(k, v)| (Value::from(k), v)).collect())
 }
 
 fn gunzip(bytes: &[u8]) -> Result<Vec<u8>, Error> {
@@ -138,7 +168,7 @@ fn witness(circuit: &serde_json::Value, inputs_toml: &str) -> Result<(Vec<u8>, u
     let [main] = &program.functions[..] else {
         return Err(failed("a circuit of one function was expected"));
     };
-    let solver = bn254_blackbox_solver::Bn254BlackBoxSolver(false);
+    let solver = bn254_blackbox_solver::Bn254BlackBoxSolver;
     let mut vm = ACVM::new(&solver, &main.opcodes, initial, &program.unconstrained_functions, &main.assert_messages);
     match vm.solve() {
         ACVMStatus::Solved => {}
@@ -189,6 +219,13 @@ fn linker(shared: &Arc<Shared>) -> wasmtime::Result<Linker<()>> {
     let mut l = Linker::new(&shared.engine);
     // Its log lines. Not shown: they are progress notes, not errors.
     l.func_wrap("env", "logstr", |_at: i32| {})?;
+    // How it reports a failure it cannot return: a message, then a trap.
+    let s = shared.clone();
+    l.func_wrap("env", "throw_or_abort_impl", move |at: i32| -> wasmtime::Result<()> {
+        let text = read(&s.memory, at as u32, 256).unwrap_or_default();
+        let text = String::from_utf8_lossy(text.split(|b| *b == 0).next().unwrap_or(&[])).into_owned();
+        Err(wasmtime::Error::msg(format!("it stopped: {text}")))
+    })?;
     let s = shared.clone();
     l.func_wrap("env", "env_hardware_concurrency", move || -> i32 { s.threads as i32 })?;
     let s = shared.clone();
@@ -271,46 +308,107 @@ impl Running {
         write(&self.shared.memory, at as u32, bytes)?;
         Ok(at)
     }
-    /// A buffer as Barretenberg reads it: four bytes of length, then the bytes.
-    fn alloc_vec(&mut self, bytes: &[u8]) -> wasmtime::Result<i32> {
-        let mut v = (bytes.len() as u32).to_be_bytes().to_vec();
-        v.extend_from_slice(bytes);
-        let at = self.alloc(&v);
-        v.zeroize();
-        at
-    }
-    /// A buffer Barretenberg allocated, whose address it left at `slot`.
-    fn take_vec(&mut self, slot: i32) -> wasmtime::Result<Vec<u8>> {
+    /// One command through Barretenberg's `bbapi`: `[[name, payload]]` in
+    /// msgpack, answered with `[response name, payload]`. The input is
+    /// wiped on this side once it has been copied in, the payload and its
+    /// encoding both, since a proving command carries the witness.
+    fn bbapi(&mut self, name: &str, payload: Value) -> wasmtime::Result<Value> {
+        let mut command = Value::Array(vec![Value::Array(vec![Value::from(name), payload])]);
+        let mut input = Vec::new();
+        let encoded = rmpv::encode::write_value(&mut input, &command);
+        wipe(&mut command);
+        encoded.map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+        let at = self.alloc(&input);
+        let len = input.len() as i32;
+        input.zeroize();
+        let at = at?;
+        // Where it leaves the answer's address and length; zero asks it to
+        // allocate the answer itself.
+        let out_at = self.alloc(&[0; 4])?;
+        let out_len = self.alloc(&[0; 4])?;
+        self.call("bbapi", &[at, len, out_at, out_len])?;
         let m = &self.shared.memory;
-        let at = u32::from_le_bytes(read(m, slot as u32, 4)?.try_into().unwrap());
-        let len = u32::from_be_bytes(read(m, at, 4)?.try_into().unwrap());
-        read(m, at.checked_add(4).ok_or_else(|| wasmtime::Error::msg("bad address"))?, len as usize)
+        let answer_at = u32::from_le_bytes(read(m, out_at as u32, 4)?.try_into().unwrap());
+        let answer_len = u32::from_le_bytes(read(m, out_len as u32, 4)?.try_into().unwrap());
+        let answer = read(m, answer_at, answer_len as usize)?;
+        let answer = rmpv::decode::read_value(&mut &answer[..]).map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+        match answer.as_array().map(Vec::as_slice) {
+            Some([kind, payload]) if kind.as_str() == Some("ErrorResponse") => Err(wasmtime::Error::msg(
+                field(payload, "message").and_then(Value::as_str).unwrap_or("an error without a message").to_string(),
+            )),
+            Some([_, payload]) => Ok(payload.clone()),
+            _ => Err(wasmtime::Error::msg("an answer of an unexpected shape")),
+        }
     }
 }
 
-fn run_prover(acir: &[u8], witness: &[u8], threads: u32) -> Result<Vec<u8>, Error> {
+/// A prover with its reference string loaded.
+fn start(threads: u32) -> wasmtime::Result<Running> {
     let target = env!("KENTER_PROVER_TARGET");
-    let engine = Engine::new(&engine_config(target)).map_err(failed)?;
+    let engine = Engine::new(&engine_config(target))?;
     // Safe because the bytes are part of this program: build.rs made them
     // from the pinned wasm with these same settings, and wasmtime refuses
     // bytes made by another version or for another target.
-    let module = unsafe { Module::deserialize(&engine, PROVER) }.map_err(failed)?;
-    let memory = SharedMemory::new(&engine, MemoryType::shared(32, MAX_PAGES as u32)).map_err(failed)?;
+    let module = unsafe { Module::deserialize(&engine, PROVER) }?;
+    let memory = SharedMemory::new(&engine, MemoryType::shared(MIN_PAGES, MAX_PAGES as u32))?;
     let shared = Arc::new(Shared { engine, module, memory, threads, next_thread: AtomicI32::new(1) });
     let mut store = Store::new(&shared.engine, ());
-    let instance = instance(&shared, &mut store).map_err(failed)?;
+    let instance = instance(&shared, &mut store)?;
     let mut p = Running { shared, store, instance };
-    let mut go = || -> wasmtime::Result<Vec<u8>> {
-        p.call("_initialize", &[])?;
-        let g1 = p.alloc(G1)?;
-        let points = p.alloc(&((G1.len() / 64) as u32).to_be_bytes())?;
-        let g2 = p.alloc(G2)?;
-        p.call("srs_init_srs", &[g1, points, g2])?;
-        let acir = p.alloc_vec(acir)?;
-        let witness = p.alloc_vec(witness)?;
-        let slot = p.alloc(&[0; 4])?;
-        p.call("acir_prove_ultra_keccak_honk", &[acir, witness, slot])?;
-        p.take_vec(slot)
+    p.call("_initialize", &[])?;
+    p.bbapi(
+        "SrsInitSrs",
+        map(vec![
+            ("points_buf", Value::Binary(G1.to_vec())),
+            ("num_points", Value::from((G1.len() / 64) as u32)),
+            ("g2_point", Value::Binary(G2.to_vec())),
+        ]),
+    )?;
+    Ok(p)
+}
+
+/// The zero-knowledge flavour with the Keccak transcript: what the
+/// contract's verifier takes (bb's `-t evm`).
+fn settings() -> Value {
+    map(vec![
+        ("ipa_accumulation", Value::Boolean(false)),
+        ("oracle_hash_type", Value::from("keccak")),
+        ("disable_zk", Value::Boolean(false)),
+        ("optimized_solidity_verifier", Value::Boolean(false)),
+    ])
+}
+
+fn run_prover(acir: &[u8], witness: &[u8], threads: u32) -> Result<Value, Error> {
+    let go = || -> wasmtime::Result<Value> {
+        let mut p = start(threads)?;
+        let circuit = map(vec![
+            ("name", Value::from("kenter_note")),
+            ("bytecode", Value::Binary(acir.to_vec())),
+            ("verification_key", Value::Binary(VK.to_vec())),
+        ]);
+        let witness = Value::Binary(witness.to_vec());
+        p.bbapi("CircuitProve", map(vec![("circuit", circuit), ("witness", witness), ("settings", settings())]))
     };
     go().map_err(|e| failed(format!("{e:#}")))
+}
+
+/// Checks a proof with Barretenberg's own verifier and the circuit's key. A
+/// wallet can use this before paying for a transaction; it is not the
+/// contract's check, which the ledger makes with its own verifier.
+pub fn verify(proof: &Proof) -> Result<bool, Error> {
+    let fields = |bytes: &[u8]| -> Result<Value, Error> {
+        if bytes.len() % 32 != 0 {
+            return Err(Error::Inputs("a proof is a whole number of 32-byte values".into()));
+        }
+        Ok(Value::Array(bytes.chunks(32).map(|c| Value::Binary(c.to_vec())).collect()))
+    };
+    let request = map(vec![
+        ("verification_key", Value::Binary(VK.to_vec())),
+        ("public_inputs", fields(&proof.public_inputs.concat())?),
+        ("proof", fields(&proof.proof)?),
+        ("settings", settings()),
+    ]);
+    let go = || -> wasmtime::Result<Value> { start(1)?.bbapi("CircuitVerify", request) };
+    let out = go().map_err(|e| failed(format!("{e:#}")))?;
+    field(&out, "verified").and_then(Value::as_bool).ok_or_else(|| failed("an answer without a verdict"))
 }

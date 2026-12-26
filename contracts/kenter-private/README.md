@@ -4,12 +4,11 @@
 note is a hidden entry in a Merkle tree and is spent with a zero-knowledge
 proof. The mint and roster are not involved and are not changed.
 
-It must not hold real value as it stands:
-
-- The proof verifier it is built against accepts only the non-private proof
-  flavour. A proof on the ledger can leak the secrets it was made from.
-- The Noir toolchain that verifier pins (Noir 1.0.0-beta.9, bb 0.87.0)
-  predates the fix for a critical proof-forgery bug.
+It must not hold real value as it stands. Proofs use the zero-knowledge
+flavour of the UltraHonk verifier (`ultrahonk_soroban_verifier`
+0.2.0-beta.1, with Noir 1.0.0 and bb 6.1.0), which hides what a proof was
+made from. That release, its port to bb 6.1 and its zero-knowledge
+verification have not been externally audited.
 
 ## What is here
 

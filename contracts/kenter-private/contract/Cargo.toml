@@ -17,5 +17,6 @@ soroban-poseidon = { workspace = true }
 
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
-rs-soroban-ultrahonk = { git = "https://github.com/NethermindEth/rs-soroban-ultrahonk", rev = "2d7e5f4" }
+# ultrahonk_soroban_verifier 0.2.0-beta.1, deployed with the zero-knowledge flavour.
+rs-soroban-ultrahonk = { git = "https://github.com/NethermindEth/rs-soroban-ultrahonk", rev = "f5b60dde0eee88506598aaea8b5a2881d6666129" }
 sha2 = "0.10"

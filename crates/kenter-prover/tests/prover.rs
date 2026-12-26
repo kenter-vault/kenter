@@ -20,23 +20,46 @@ fn scenario(key: &str) -> [u8; 32] {
     bytes.try_into().unwrap()
 }
 
-/// The contract's tests replay these proofs against the real verifier, so
-/// producing the same bytes here means this prover's proofs verify.
+/// Checks a proof with Barretenberg's verifier and the circuit's key. The
+/// Soroban verifier's check of this prover's proofs is in the contract's
+/// tests, on fixtures made with it (`make-fixtures.sh` with
+/// `KENTER_PROVER`).
+fn verifies(p: &kenter_prover::Proof) -> bool {
+    kenter_prover::verify(p).unwrap()
+}
+
+/// The three spends the contract's tests replay: each proof verifies, and
+/// its public values are the scenario's.
 #[test]
-fn it_makes_the_proofs_the_contract_tests_replay() {
+fn it_proves_the_spends_the_contract_tests_replay() {
     for name in ["pay1", "pay2", "redeem"] {
         let p = prove(&text(&format!("{name}.toml")), None).unwrap();
-        assert_eq!(p.proof, fixture(&format!("{name}.proof")), "{name}");
+        assert!(verifies(&p), "{name} does not verify");
         assert_eq!(p.public_inputs.len(), 3);
         assert_eq!(p.public_inputs[0], scenario(&format!("{name}_root")), "{name} root");
         assert_eq!(p.public_inputs[1], scenario(&format!("{name}_nullifier")), "{name} nullifier");
+        assert_eq!(p.proof.len(), fixture(&format!("{name}.proof")).len(), "{name} length");
     }
 }
 
+/// Two proofs of one spend differ, as zero-knowledge proofs must, and both
+/// verify. One of them is made on a single thread.
 #[test]
-fn one_thread_gives_the_same_proof() {
-    let p = prove(&text("pay1.toml"), Some(1)).unwrap();
-    assert_eq!(p.proof, fixture("pay1.proof"));
+fn proofs_are_randomised_and_one_thread_works() {
+    let a = prove(&text("pay1.toml"), None).unwrap();
+    let b = prove(&text("pay1.toml"), Some(1)).unwrap();
+    assert_ne!(a.proof, b.proof);
+    assert_eq!(a.public_inputs, b.public_inputs);
+    assert!(verifies(&a) && verifies(&b));
+}
+
+/// A proof checked against another spend's public values is refused, so
+/// the check above is not one that passes anything.
+#[test]
+fn a_proof_does_not_verify_for_other_public_values() {
+    let mut p = prove(&text("pay1.toml"), None).unwrap();
+    p.public_inputs[1] = scenario("pay2_nullifier");
+    assert!(!verifies(&p));
 }
 
 fn with_line(inputs: &str, name: &str, line: Option<&str>) -> String {
@@ -93,7 +116,7 @@ fn the_reference_string_matches_the_verifier() {
     let g1 = std::fs::read(format!("{fetched}/bn254_g1.dat")).unwrap();
     let g2 = std::fs::read(format!("{fetched}/bn254_g2.dat")).unwrap();
 
-    // From rs-soroban-ultrahonk at 2d7e5f4, ultrahonk-soroban-verifier/src/ec.rs,
+    // From rs-soroban-ultrahonk at f5b60dd, crates/ultrahonk-soroban-verifier/src/ec.rs,
     // LHS_G2_BYTES: the imaginary part of each coordinate first.
     const VERIFIER_G2: &str = "260e01b251f6f1c7e7ff4e580791dee8ea51d87a358e038b4efe30fac09383c1\
         0118c4d5b837bcc2bc89b5b398b5974e9f5944073b32078b7e231fec938883b0\

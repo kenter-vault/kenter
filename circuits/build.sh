@@ -20,9 +20,8 @@ grep -q "^global DEPTH: u32 = $DEPTH;" "$OUT/src/main.nr" || { echo "could not s
 printf '[package]\nname = "kenter_note"\ntype = "bin"\nauthors = [""]\n\n[dependencies]\nposeidon = { path = "../../vendor/poseidon" }\n' > "$OUT/Nargo.toml"
 cd "$OUT"
 nargo compile
-# bb 0.87 reads the gzipped circuit, not nargo's JSON wrapper around it.
-python3 -c "import json,base64,sys; open(sys.argv[2],'wb').write(base64.b64decode(json.load(open(sys.argv[1]))['bytecode']))" target/kenter_note.json target/kenter_note.acir.gz
-rm -rf vk.d && mkdir vk.d
-bb write_vk --scheme ultra_honk --oracle_hash keccak --bytecode_path target/kenter_note.acir.gz --output_path vk.d --output_format bytes_and_fields
+# One key for both proof flavours; the proofs use the zero-knowledge one.
+rm -rf vk.d
+bb write_vk -t evm -b target/kenter_note.json -o vk.d >/dev/null
 cp vk.d/vk vk && rm -rf vk.d
-echo "depth $DEPTH: $(bb gates --scheme ultra_honk -b target/kenter_note.acir.gz 2>/dev/null | grep -E 'circuit_size' | tr -d ' ,')  vk sha256 $(sha256sum vk | cut -d' ' -f1)"
+echo "depth $DEPTH: $(bb gates -b target/kenter_note.json 2>/dev/null | grep -E 'circuit_size' | tr -d ' ,')  vk sha256 $(sha256sum vk | cut -d' ' -f1)"

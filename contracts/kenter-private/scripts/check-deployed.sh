@@ -9,6 +9,8 @@
 # With no ids, checks every private contract listed for testnet in
 # crates/kenter-client/src/network.rs. For each contract:
 #
+#   - its verifier takes only zero-knowledge proofs (flavour 1). The key does
+#     not show this: both flavours of a circuit share one key;
 #   - its verifier holds the key in contract/tests/fixtures/vk, the key of
 #     circuits/kenter_note at the depth the fixtures were made at, and that
 #     key is the one whose hash the wallet's build lists (PRIVATE_VK_SHA256);
@@ -78,6 +80,11 @@ for pool in "$@"; do
     || { fail "cannot read the key of verifier $verifier"; continue; }
   if [ "$key" = "$want_key" ]; then echo "  ok    verifier $verifier holds this circuit's key"
   else fail "verifier $verifier holds key $key, this circuit's is $want_key"; fi
+
+  flavour=$(stellar contract invoke --id "$verifier" --source "$SOURCE" "${NET[@]}" --send no -- flavour 2>/dev/null | tr -d '\r"') \
+    || { fail "cannot read the flavour of verifier $verifier"; continue; }
+  if [ "$flavour" = "1" ]; then echo "  ok    verifier $verifier takes only zero-knowledge proofs"
+  else fail "verifier $verifier has flavour ${flavour:-unreadable}, not 1 (zero-knowledge)"; fi
 
   stellar contract fetch --id "$verifier" "${NET[@]}" --out-file "$work/v.wasm" >/dev/null 2>&1 \
     || { fail "cannot fetch the code of verifier $verifier"; continue; }

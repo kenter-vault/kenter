@@ -1,9 +1,12 @@
 //! The wallet's hash (`kenter-note`) against Noir's own, on random inputs.
 //!
 //! `kenter-note` takes its permutation from a published crate and wraps it
-//! in its own sponge. Noir's crate is the reference the circuit is built
-//! with. This is the one place both can be linked, so the comparison lives
-//! here.
+//! in its own sponge. The reference is the circuit's: Noir's own
+//! permutation, under the sponge of the Poseidon library the circuit is
+//! built with (`circuits/vendor/poseidon/src/poseidon2.nr`,
+//! `hash_internal`), written out below. Noir's crates no longer carry a
+//! sponge of their own. This is the one place both permutations can be
+//! linked, so the comparison lives here.
 
 use acvm::{AcirField, FieldElement};
 use kenter_note::Field;
@@ -19,10 +22,30 @@ fn random_field() -> [u8; 32] {
     }
 }
 
+/// The circuit's hash: rate 3, the length times 2^64 in the last state
+/// element, a permutation after each full block of three, the rest added in,
+/// and one more permutation unless the input ended on a full block (or was
+/// empty).
 fn noir(inputs: &[[u8; 32]]) -> [u8; 32] {
+    const RATE: usize = 3;
     let values: Vec<FieldElement> = inputs.iter().map(|b| FieldElement::from_be_bytes_reduce(b)).collect();
-    let out = bn254_blackbox_solver::poseidon_hash(&values, false).unwrap();
-    out.to_be_bytes().try_into().unwrap()
+    let permute = |s: Vec<FieldElement>| bn254_blackbox_solver::poseidon2_permutation(&s).unwrap();
+    let mut state = vec![FieldElement::zero(); 4];
+    state[RATE] = FieldElement::from(values.len() as u128) * FieldElement::from(1u128 << 64);
+    let full = values.len() / RATE;
+    for chunk in values.chunks(RATE).take(full) {
+        for (s, v) in state.iter_mut().zip(chunk) {
+            *s += *v;
+        }
+        state = permute(state);
+    }
+    for (s, v) in state.iter_mut().zip(&values[full * RATE..]) {
+        *s += *v;
+    }
+    if values.is_empty() || values.len() % RATE != 0 {
+        state = permute(state);
+    }
+    state[0].to_be_bytes().try_into().unwrap()
 }
 
 fn ours(inputs: &[[u8; 32]]) -> [u8; 32] {

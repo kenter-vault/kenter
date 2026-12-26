@@ -1,8 +1,8 @@
 //! The private contract, tested two ways.
 //!
-//! `real`: against the real UltraHonk verifier, replaying proofs made by the
-//! Noir circuit for one fixed scenario (`scripts/make-fixtures.sh`). These
-//! show that what the contract binds into a proof is what the circuit proves.
+//! `real`: against the real UltraHonk verifier in its zero-knowledge flavour,
+//! replaying proofs made by the Noir circuit for one fixed scenario
+//! (`scripts/make-fixtures.sh`). These show that what the contract binds into a proof is what the circuit proves.
 //!
 //! `logic`: against a verifier that accepts anything, for the rules that do
 //! not depend on a proof: the tree, the root window, a full tree, fees.
@@ -138,7 +138,7 @@ fn real() -> Real {
     let w = world(
         |env| {
             let vk = Bytes::from_slice(env, &fixture("vk"));
-            env.register(rs_soroban_ultrahonk::UltraHonkVerifierContract, (vk,))
+            env.register(rs_soroban_ultrahonk::UltraHonkVerifierContract, (vk, rs_soroban_ultrahonk::Flavour::Zk))
         },
         Some(CONTRACT),
         32,
@@ -349,7 +349,7 @@ fn a_proof_is_bound_to_the_contract() {
     let other = world(
         |env| {
             let vk = Bytes::from_slice(env, &fixture("vk"));
-            env.register(rs_soroban_ultrahonk::UltraHonkVerifierContract, (vk,))
+            env.register(rs_soroban_ultrahonk::UltraHonkVerifierContract, (vk, rs_soroban_ultrahonk::Flavour::Zk))
         },
         None,
         32,
