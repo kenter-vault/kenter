@@ -6,8 +6,8 @@ program: `kenter prove-spend`, and the `SpendProver` port in `kenter-wallet`.
 
 **Testnet only**, like the contract: the proving system version it carries
 is the one the testnet verifier pins (Barretenberg 6.1.0, Noir 1.0.0), and
-that verifier release has not been audited. Proofs are of the
-zero-knowledge flavour.
+that verifier release has had no external security review. Proofs are of
+the zero-knowledge flavour.
 
 ## What is inside
 

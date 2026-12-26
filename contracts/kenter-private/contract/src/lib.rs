@@ -27,7 +27,7 @@
 //!
 //! TESTNET ONLY as it stands: the verifier release it is deployed with (the
 //! zero-knowledge flavour of ultrahonk_soroban_verifier 0.2.0-beta.1) has
-//! not been externally audited.
+//! had no external security review.
 #![no_std]
 
 pub mod note;

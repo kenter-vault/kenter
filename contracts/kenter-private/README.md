@@ -8,7 +8,7 @@ It must not hold real value as it stands. Proofs use the zero-knowledge
 flavour of the UltraHonk verifier (`ultrahonk_soroban_verifier`
 0.2.0-beta.1, with Noir 1.0.0 and bb 6.1.0), which hides what a proof was
 made from. That release, its port to bb 6.1 and its zero-knowledge
-verification have not been externally audited.
+verification have had no external security review.
 
 ## What is here
 

@@ -34,7 +34,7 @@
 #                        defaults). Unused on Linux.
 #
 # Testnet only: the network is fixed below, and the verifier release it
-# deploys has not been audited (README.md).
+# deploys has had no external security review (README.md).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 

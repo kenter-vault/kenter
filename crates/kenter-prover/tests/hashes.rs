@@ -4,8 +4,8 @@
 //! in its own sponge. The reference is the circuit's: Noir's own
 //! permutation, under the sponge of the Poseidon library the circuit is
 //! built with (`circuits/vendor/poseidon/src/poseidon2.nr`,
-//! `hash_internal`), written out below. Noir's crates no longer carry a
-//! sponge of their own. This is the one place both permutations can be
+//! `hash_internal`), written out below: Noir's crates carry only the
+//! permutation. This is the one place both permutations can be
 //! linked, so the comparison lives here.
 
 use acvm::{AcirField, FieldElement};
