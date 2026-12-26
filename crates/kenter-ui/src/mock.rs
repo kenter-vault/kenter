@@ -346,8 +346,8 @@ fn screen(name: &str) -> Screen {
                     error: None,
                 }
             } else {
-                let c = "CCVARZR3INTYBVT6ODDK7M42GP4YWLNKJRT7TLECNVM2NR7B7OM6PBMC";
-                let o = "CDWPZVJIXMBIZNF53XUEOF37WNLBJZD7B2DU5UCYQ5EHMCUUT44ECEX7";
+                let c = "CAVDCCFOFALUWNQMWNR2GIUEADZ7AVWVAAX52Y4ERX5HULVDXC63YNOD";
+                let o = "CA6W7CY3AIW2MSAXQ6KHKC2ISGQNXEHLDMC72DHEGJ35NOXZLYHSOLG7";
                 kenter_ui::PrivateReceiveState::Ready {
                     request: format!(
                         "kenter-private-request:2:{c}:{},{o}:{},{o}:{}",
