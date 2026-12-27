@@ -58,6 +58,9 @@ pub const MAX_LEAVES_PER_READ: u32 = 64;
 
 const DAY_IN_LEDGERS: u32 = 17_280;
 
+/// Bytes of the pairing-point object at the start of every proof: 8 words.
+const PAIRING_OBJECT_BYTES: u32 = 256;
+
 #[contracterror]
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -382,6 +385,17 @@ fn spend(
     let store = env.storage().persistent();
     if store.has(&key) {
         return Err(Error::NullifierUsed);
+    }
+
+    // A proof begins with the 8 words of its pairing-point object. The
+    // circuit is not recursive, so the prover always leaves them zero (the
+    // default object), and the circuit fixes them to zero. A proof that sets
+    // them would only send the verifier down its path for folding in another
+    // proof's pairing claim, which this contract has no use for, so it is
+    // refused before the verifier is called.
+    let default_object = Bytes::from_array(env, &[0u8; PAIRING_OBJECT_BYTES as usize]);
+    if proof.len() < PAIRING_OBJECT_BYTES || proof.slice(..PAIRING_OBJECT_BYTES) != default_object {
+        return Err(Error::BadProof);
     }
 
     // The circuit's public values, in its order: root, nullifier, context.

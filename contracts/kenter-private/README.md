@@ -77,6 +77,9 @@ Rules it enforces:
 - A commitment already in the tree is refused, and so is zero.
 - When every position is used, `deposit` and `pay` are refused. `redeem`
   inserts nothing and keeps working.
+- A proof whose first 256 bytes (its pairing-point object) are not zero is
+  refused before the verifier is called. The circuit does not verify other
+  proofs, so an honest proof always leaves them zero.
 - Nothing is keyed on the proof's bytes.
 - `redeem` refuses to pay this contract or the asset's own contract, where
   the value would be lost.

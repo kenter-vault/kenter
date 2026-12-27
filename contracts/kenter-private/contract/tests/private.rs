@@ -118,7 +118,7 @@ impl World {
     }
 
     fn any_proof(&self) -> Bytes {
-        Bytes::from_array(&self.env, &[0u8; 8])
+        Bytes::from_array(&self.env, &[0u8; 264])
     }
 }
 
@@ -747,4 +747,24 @@ fn a_refused_spend_is_not_listed() {
     use sha2::{Digest, Sha256};
     let once: [u8; 32] = Sha256::new().chain_update([0u8; 32]).chain_update(n.to_array()).finalize().into();
     assert_eq!(w.client.spent_digest().to_array(), once, "the refused spends left the digest alone");
+}
+
+#[test]
+fn a_proof_with_a_pairing_object_is_refused_before_the_verifier() {
+    // The verifier here accepts everything, so only the pool's own check
+    // can refuse these.
+    let w = logic(32);
+    w.deposit(1);
+    let root = w.client.root();
+    let mut set = [0u8; 264];
+    set[255] = 1;
+    let set = Bytes::from_array(&w.env, &set);
+    let res = w.client.try_pay(&root, &w.commitment(60), &w.commitment(61), &set);
+    assert_eq!(res, Err(Ok(Error::BadProof)));
+    let short = Bytes::from_array(&w.env, &[0u8; 255]);
+    let res = w.client.try_pay(&root, &w.commitment(60), &w.commitment(61), &short);
+    assert_eq!(res, Err(Ok(Error::BadProof)));
+    assert!(!w.client.is_spent(&w.commitment(60)));
+    let ok = w.client.try_pay(&root, &w.commitment(60), &w.commitment(61), &w.any_proof());
+    assert!(ok.is_ok());
 }
