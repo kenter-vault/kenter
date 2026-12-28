@@ -7,10 +7,12 @@
 //! `logic`: against a verifier that accepts anything, for the rules that do
 //! not depend on a proof: the tree, the root window, a full tree, fees.
 
-use kenter_private::{note, Config, Error, KenterPrivate, KenterPrivateClient, ROOT_LIFE};
+use kenter_private::{
+    note, Config, Error, KenterPrivate, KenterPrivateClient, MAX_BUMPS_PER_CALL, ROOT_LIFE,
+};
 use soroban_sdk::{
-    contract, contractimpl,
-    testutils::{Address as _, Ledger},
+    contract, contractimpl, contracttype,
+    testutils::{storage::Instance as _, storage::Persistent as _, Address as _, Ledger},
     token, Address, Bytes, BytesN, Env, U256,
 };
 use std::{collections::HashMap, fs};
@@ -767,4 +769,191 @@ fn a_proof_with_a_pairing_object_is_refused_before_the_verifier() {
     assert!(!w.client.is_spent(&w.commitment(60)));
     let ok = w.client.try_pay(&root, &w.commitment(60), &w.commitment(61), &w.any_proof());
     assert!(ok.is_ok());
+}
+
+// ------------------------------------------------------------------- rent
+
+/// The contract's own day, which it does not export.
+const DAY_IN_LEDGERS: u32 = 17_280;
+
+/// The persistent keys the contract writes, as the tests need to name them.
+/// `Key` is private to the contract, so the tests rebuild the same values.
+#[contracttype]
+#[derive(Clone)]
+enum TestKey {
+    Leaf(u32),
+    Commit(BytesN<32>),
+    Null(BytesN<32>),
+    Spent(u32),
+}
+
+impl World {
+    /// Remaining life of one persistent entry, or None if it is not there.
+    fn ttl(&self, key: &TestKey) -> Option<u32> {
+        self.env.as_contract(&self.client.address, || {
+            let s = self.env.storage().persistent();
+            if s.has(key) {
+                Some(s.get_ttl(key))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn instance_ttl(&self) -> u32 {
+        self.env
+            .as_contract(&self.client.address, || self.env.storage().instance().get_ttl())
+    }
+}
+
+#[test]
+fn bump_extends_the_instance_and_takes_no_auth() {
+    let w = logic(8);
+    w.deposit(0);
+    // Run the instance down to just inside its life.
+    let before = w.instance_ttl();
+    w.env.ledger().with_mut(|l| l.sequence_number += before - 10);
+    assert!(w.instance_ttl() < 20);
+
+    let until = w.client.bump();
+    assert!(w.instance_ttl() > 100 * DAY_IN_LEDGERS, "instance life: {}", w.instance_ttl());
+    assert_eq!(until, w.env.ledger().sequence() + w.instance_ttl());
+    // Rent is payable by anyone: the call requires no signature.
+    assert!(w.env.auths().is_empty());
+}
+
+/// An ordinary call must never extend the instance: it carries the code
+/// entry, and that bill is a keeper's, not a depositor's.
+#[test]
+fn a_deposit_or_a_spend_never_extends_the_instance() {
+    let w = logic(8);
+    let fresh = w.instance_ttl();
+    w.deposit(0);
+    assert_eq!(w.instance_ttl(), fresh, "a deposit extended the instance");
+    let root = w.client.root();
+    w.client.pay(&root, &w.commitment(500), &w.commitment(501), &w.any_proof());
+    assert_eq!(w.instance_ttl(), fresh, "a spend extended the instance");
+    // Only an explicit bump does, and it goes to the full extension.
+    w.client.bump();
+    assert_eq!(w.instance_ttl(), 120 * DAY_IN_LEDGERS);
+}
+
+#[test]
+fn a_bump_tops_up_whatever_life_is_left() {
+    let w = logic(8);
+    w.deposit(0);
+    w.client.bump();
+    let full = w.instance_ttl();
+    // Not near archival at all, yet the top-up still happens -- that is what
+    // keeps a keeper's cost even and the lazy threshold out of reach.
+    w.env.ledger().with_mut(|l| l.sequence_number += 1_000);
+    assert!(w.instance_ttl() < full);
+    w.client.bump();
+    assert_eq!(w.instance_ttl(), full);
+}
+
+#[test]
+fn a_deposit_gives_its_leaf_and_commitment_a_full_life() {
+    let w = logic(8);
+    w.deposit(0);
+    let leaf = TestKey::Leaf(0);
+    let commit = TestKey::Commit(w.commitment(0));
+    // Both entries a deposit writes, not just the one a wallet downloads.
+    assert!(w.ttl(&leaf).unwrap() > 100 * DAY_IN_LEDGERS, "leaf: {:?}", w.ttl(&leaf));
+    assert!(w.ttl(&commit).unwrap() > 100 * DAY_IN_LEDGERS, "commit: {:?}", w.ttl(&commit));
+}
+
+#[test]
+fn bump_leaves_extends_the_leaf_and_the_record_that_refuses_a_duplicate() {
+    let w = logic(8);
+    for n in 0..5 {
+        w.deposit(n);
+    }
+    let leaf = TestKey::Leaf(3);
+    let commit = TestKey::Commit(w.commitment(3));
+    let fresh = w.ttl(&leaf).unwrap();
+    w.env.ledger().with_mut(|l| l.sequence_number += 50_000);
+    assert!(w.ttl(&leaf).unwrap() < fresh);
+
+    assert_eq!(w.client.bump_leaves(&0, &64), 5);
+    assert_eq!(w.ttl(&leaf).unwrap(), fresh);
+    assert_eq!(w.ttl(&commit).unwrap(), fresh);
+    assert!(w.env.auths().is_empty());
+}
+
+#[test]
+fn bump_leaves_stops_at_the_leaf_count_and_never_reads_past_it() {
+    let w = logic(8);
+    for n in 0..3 {
+        w.deposit(n);
+    }
+    // Asking for more than exists extends what exists and no more. Reading a
+    // position that was never written would panic, so this is the check that
+    // a keeper cannot be made to do it by passing a wide range.
+    assert_eq!(w.client.bump_leaves(&0, &64), 3);
+    assert_eq!(w.client.bump_leaves(&2, &64), 1);
+    assert_eq!(w.client.bump_leaves(&3, &64), 0);
+    assert_eq!(w.client.bump_leaves(&99, &64), 0);
+    // And the per-call ceiling holds.
+    for n in 3..100 {
+        w.deposit(n);
+    }
+    assert_eq!(w.client.bump_leaves(&0, &1_000), MAX_BUMPS_PER_CALL);
+}
+
+#[test]
+fn bump_nullifiers_extends_the_spend_record_and_its_place_in_the_list() {
+    let w = logic(8);
+    w.deposit(0);
+    let root = w.client.root();
+    let nullifier = w.commitment(500);
+    w.client.pay(&root, &nullifier, &w.commitment(501), &w.any_proof());
+    assert!(w.client.is_spent(&nullifier));
+
+    let null = TestKey::Null(nullifier.clone());
+    let place = TestKey::Spent(0);
+    let fresh = w.ttl(&null).unwrap();
+    assert!(fresh > 100 * DAY_IN_LEDGERS, "a spend writes a full life: {fresh}");
+    w.env.ledger().with_mut(|l| l.sequence_number += 50_000);
+    assert!(w.ttl(&null).unwrap() < fresh);
+
+    assert_eq!(w.client.bump_nullifiers(&0, &64), 1);
+    assert_eq!(w.ttl(&null).unwrap(), fresh);
+    assert_eq!(w.ttl(&place).unwrap(), fresh);
+    assert_eq!(w.client.bump_nullifiers(&1, &64), 0);
+    assert!(w.env.auths().is_empty());
+}
+
+/// The point of the whole exercise: a pool nobody bumps loses its leaves, and
+/// a pool a keeper walks does not.
+#[test]
+fn a_keeper_keeps_every_entry_alive_past_the_extension_window() {
+    let w = logic(8);
+    for n in 0..5 {
+        w.deposit(n);
+    }
+    let root = w.client.root();
+    w.client.pay(&root, &w.commitment(500), &w.commitment(501), &w.any_proof());
+
+    // Walk it the way a keeper would, once a month for a year.
+    for _ in 0..12 {
+        w.env.ledger().with_mut(|l| l.sequence_number += 30 * DAY_IN_LEDGERS);
+        w.client.bump();
+        let mut start = 0;
+        loop {
+            let done = w.client.bump_leaves(&start, &64);
+            if done == 0 {
+                break;
+            }
+            start += done;
+        }
+        w.client.bump_nullifiers(&0, &64);
+    }
+
+    // Everything is still readable, and still agrees with itself.
+    assert_eq!(w.client.leaf_count(), 6);
+    assert_eq!(w.client.leaves(&0, &64).len(), 6);
+    assert!(w.client.is_spent(&w.commitment(500)));
+    assert!(w.instance_ttl() > 100 * DAY_IN_LEDGERS);
+    assert!(w.ttl(&TestKey::Leaf(0)).unwrap() > 100 * DAY_IN_LEDGERS);
 }

@@ -61,6 +61,65 @@ const DAY_IN_LEDGERS: u32 = 17_280;
 /// Bytes of the pairing-point object at the start of every proof: 8 words.
 const PAIRING_OBJECT_BYTES: u32 = 256;
 
+/// How much life a bump asks for.
+const TTL_EXTEND: u32 = 120 * DAY_IN_LEDGERS;
+
+/// How little life an entry may have before an ordinary call tops it up.
+const TTL_THRESHOLD: u32 = 30 * DAY_IN_LEDGERS;
+
+/// `bump_leaves` and `bump_nullifiers` extend at most this many per call.
+///
+/// Each entry is its own ledger key in the transaction's footprint, so the
+/// ceiling is the transaction's, not this contract's. Kept at the read
+/// ceiling so a keeper can walk the tree with the same stride it syncs at.
+pub const MAX_BUMPS_PER_CALL: u32 = MAX_LEAVES_PER_READ;
+
+/// The extension to request: what we want, or the network's ceiling,
+/// whichever is lower.
+///
+/// `extend_ttl` is defined against the live `max_entry_ttl`, so a constant
+/// written above it is at best clamped and at worst a comment that lies
+/// about how long an entry survives.
+fn extend_to(env: &Env) -> u32 {
+    let max = env.storage().max_ttl();
+    if TTL_EXTEND < max {
+        TTL_EXTEND
+    } else {
+        max
+    }
+}
+
+/// The threshold an ordinary call bumps at, never above the extension it
+/// could reach.
+fn threshold(env: &Env) -> u32 {
+    let to = extend_to(env);
+    if TTL_THRESHOLD < to {
+        TTL_THRESHOLD
+    } else {
+        to
+    }
+}
+
+/// Extend the instance, which carries the contract's code entry with it.
+///
+/// Every value the contract keeps for itself -- the config, the count, the
+/// frontier, the root, the spend count and its digest -- is in the instance,
+/// so this one call covers all of them.
+fn bump_instance(env: &Env, min_remaining: u32) {
+    env.storage()
+        .instance()
+        .extend_ttl(min_remaining, extend_to(env));
+}
+
+/// Extend one persistent entry. The key must exist -- `extend_ttl` panics
+/// otherwise -- so every call site follows a write, or a read that found
+/// something.
+fn bump_persistent(env: &Env, key: &Key, min_remaining: u32) {
+    env.storage()
+        .persistent()
+        .extend_ttl(key, min_remaining, extend_to(env));
+}
+
 #[contracterror]
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -327,6 +386,94 @@ impl KenterPrivate {
         }
         out
     }
+
+    // ── Rent, paid from outside ──
+
+    /// Pay this contract's own storage rent without doing anything else.
+    ///
+    /// Takes no auth and names no caller. Topping up rent cannot harm
+    /// anyone -- the caller spends their own fee to extend an entry nobody
+    /// else is charged for -- and gating it behind a privileged key would
+    /// mean a dormant pool could only be rescued by whoever still held
+    /// that key. This contract has no admin, so there would be no such
+    /// key to hold.
+    ///
+    /// The internal bumps are lazy on purpose: they top an entry up only
+    /// once it is within [`TTL_THRESHOLD`] of archival, so an ordinary
+    /// depositor or spender almost never pays rent. The cost of that is a
+    /// lottery -- when the threshold is finally crossed, the whole top-up
+    /// lands on whichever transaction is next through the door, and the
+    /// instance bump carries the code entry, the largest entry here. A
+    /// keeper calling this tops the entries back up whatever their
+    /// remaining life, so the cost tracks how often it is called and the
+    /// lazy threshold is never reached.
+    ///
+    /// **This covers the pool, not the verifier.** A contract cannot
+    /// extend another contract's entries, and a spend against a verifier
+    /// whose code has been archived fails. The verifier's instance and
+    /// code are extended from outside, by whoever runs the keeper.
+    ///
+    /// Returns the ledger the instance now lives until.
+    pub fn bump(env: Env) -> u32 {
+        bump_instance(&env, extend_to(&env));
+        env.ledger().sequence().saturating_add(extend_to(&env))
+    }
+
+    /// Pay the rent on the tree's leaves, for positions `start` onwards.
+    ///
+    /// A leaf is written once and never touched again, so a pool left
+    /// alone for longer than [`TTL_EXTEND`] has its oldest leaves archived
+    /// while nobody does anything wrong. That breaks syncing rather than
+    /// spending: a wallet rebuilds the root over every leaf, so one
+    /// archived leaf stops every wallet from proving anything, not just
+    /// the holder of that note.
+    ///
+    /// Both entries a deposit writes are extended: the leaf a wallet
+    /// downloads, and the record that refuses a second note with the same
+    /// commitment.
+    ///
+    /// The instance is topped up too, but only if it is already within
+    /// [`TTL_THRESHOLD`] of archival: that saves a keeper who walks the
+    /// leaves and forgets [`Self::bump`] from losing the contract under
+    /// its own tree. It can only ever charge someone who called in to pay
+    /// rent, never a depositor.
+    ///
+    /// Returns how many positions were extended, so a keeper can walk the
+    /// tree without reading `leaf_count` itself.
+    pub fn bump_leaves(env: Env, start: u32, limit: u32) -> u32 {
+        bump_instance(&env, threshold(&env));
+        let end = (start as u64 + limit.min(MAX_BUMPS_PER_CALL) as u64).min(count(&env));
+        let mut i = start as u64;
+        while i < end {
+            let leaf = Key::Leaf(i as u32);
+            let commitment: BytesN<32> = env.storage().persistent().get(&leaf).unwrap();
+            bump_persistent(&env, &leaf, extend_to(&env));
+            bump_persistent(&env, &Key::Commit(commitment), extend_to(&env));
+            i += 1;
+        }
+        (end.saturating_sub(start as u64)) as u32
+    }
+
+    /// Pay the rent on the list of spent notes, from `start` onwards.
+    ///
+    /// Both entries a spend writes are extended: the one a spend checks to
+    /// refuse a second spend of the same note, and its place in the list a
+    /// wallet downloads.
+    ///
+    /// Returns how many were extended.
+    pub fn bump_nullifiers(env: Env, start: u32, limit: u32) -> u32 {
+        bump_instance(&env, threshold(&env));
+        let end = (start as u64 + limit.min(MAX_BUMPS_PER_CALL) as u64).min(spent(&env));
+        let mut i = start as u64;
+        while i < end {
+            let place = Key::Spent(i as u32);
+            let nullifier: BytesN<32> = env.storage().persistent().get(&place).unwrap();
+            bump_persistent(&env, &place, extend_to(&env));
+            bump_persistent(&env, &Key::Null(nullifier), extend_to(&env));
+            i += 1;
+        }
+        (end.saturating_sub(start as u64)) as u32
+    }
 }
 
 fn config(env: &Env) -> Config {
@@ -416,7 +563,14 @@ fn spend(
 
     store.set(&key, &());
     let order = spent(env);
-    store.set(&Key::Spent(order as u32), nullifier);
+    let place = Key::Spent(order as u32);
+    store.set(&place, nullifier);
+
+    // As in `insert`, and the instance is left alone here for the same
+    // reason: a spender must not be the one who pays to extend the code.
+    bump_persistent(env, &key, extend_to(env));
+    bump_persistent(env, &place, extend_to(env));
+
     let inst = env.storage().instance();
     let previous: BytesN<32> = inst.get(&SPENT_DIGEST).unwrap();
     let mut chained = Bytes::from_array(env, &previous.to_array());
@@ -466,5 +620,17 @@ fn insert(env: &Env, cfg: &Config, commitment: &BytesN<32>, c: &U256) -> Result<
     let leaf = Key::Leaf(position);
     store.set(&leaf, commitment);
     store.set(&seen, &());
+
+    // Both entries are taken to the ceiling as they are written, so a leaf
+    // never has less life than the network's minimum for a new entry. On a
+    // network whose minimum already equals that ceiling this costs nothing.
+    //
+    // The instance is deliberately *not* bumped here. It carries the code
+    // entry, and extending 26 KB of code measured 106.8 XLM on testnet: a
+    // lazy threshold would drop that whole lump on whichever depositor
+    // happened to cross it. Rent on the instance is a keeper's job
+    // ([`KenterPrivate::bump`]), never a depositor's surprise.
+    bump_persistent(env, &leaf, extend_to(env));
+    bump_persistent(env, &seen, extend_to(env));
     Ok(position)
 }
