@@ -39,6 +39,11 @@
 #   KENTER_SOURCE      any Stellar CLI identity; it signs nothing
 #                      (default testnet-deployer)
 #   KENTER_DEPTH       the depth the fixtures were made at (default 32)
+#   KENTER_MIN_DAYS    fail when an entry has less life than this (default
+#                      30). Mainnet gives a new entry 120 days, so 30 is a
+#                      quarter of the way to archival. Testnet gives 7, so
+#                      a fresh deployment there is always under 30: pass
+#                      KENTER_MIN_DAYS=3 when checking one.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -47,6 +52,7 @@ PASSPHRASE=${KENTER_PASSPHRASE:-Test SDF Network ; September 2015}
 NET=(--rpc-url "$RPC_URL" --network-passphrase "$PASSPHRASE")
 SOURCE=${KENTER_SOURCE:-testnet-deployer}
 DEPTH=${KENTER_DEPTH:-32}
+MIN_DAYS=${KENTER_MIN_DAYS:-30}
 PY=$(command -v python3 || command -v python)
 
 LIST=../../crates/kenter-client/src/network.rs
@@ -101,7 +107,7 @@ life() {   # life WHAT LEDGERS
   if [ -z "$2" ]; then echo "  note  $1: life unreadable"; return; fi
   days=$(( $2 / 17280 ))
   if [ "$2" -le 0 ]; then fail "$1: archived"
-  elif [ "$days" -lt 30 ]; then fail "$1: only $days days left ($2 ledgers); run the keeper"
+  elif [ "$days" -lt "$MIN_DAYS" ]; then fail "$1: only $days days left ($2 ledgers); run the keeper"
   else echo "  ok    $1: $days days left"; fi
 }
 work=$(mktemp -d)
