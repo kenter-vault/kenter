@@ -156,7 +156,7 @@ pub const TESTNET_PRIVATE: &[PrivateEntry] = &[
         asset: TESTNET_USDC_SAC,
         decimals: 7,
         denomination: 100_000_000,
-        contract: "CAVDCCFOFALUWNQMWNR2GIUEADZ7AVWVAAX52Y4ERX5HULVDXC63YNOD",
+        contract: "CA5WJGDJ6JMEWBE4YTFD64UQNQRBVPUQUAWUUG66OQU6C62SZDZGHDRH",
         verifier: TESTNET_PRIVATE_VERIFIER,
     },
     PrivateEntry {
@@ -165,7 +165,7 @@ pub const TESTNET_PRIVATE: &[PrivateEntry] = &[
         asset: TESTNET_USDC_SAC,
         decimals: 7,
         denomination: 10_000_000,
-        contract: "CA6W7CY3AIW2MSAXQ6KHKC2ISGQNXEHLDMC72DHEGJ35NOXZLYHSOLG7",
+        contract: "CCJB5DKLFSB3BAR3VEBLLH74KB7E6JELYFX5FKSU6KPTVTMAGEJ472B2",
         verifier: TESTNET_PRIVATE_VERIFIER,
     },
 ];
@@ -177,12 +177,12 @@ pub const TESTNET_PRIVATE_FEES: &[PrivateEntry] = &[PrivateEntry {
     asset: TESTNET_USDC_SAC,
     decimals: 7,
     denomination: 1_000_000,
-    contract: "CBUTTX25Y7ZWDKEO5EREZ5T35H3ECOG46N6M5TSBMFASNA52KKVFSQOZ",
+    contract: "CAS6NKA2FCC6WSH2V6NUVGN2RWNDW3DCVDHINLKWOR2D3YJQ77CXA2PX",
     verifier: TESTNET_PRIVATE_VERIFIER,
 }];
 
 /// The verifier every testnet private contract was built with.
-pub const TESTNET_PRIVATE_VERIFIER: &str = "CAXVAF2ECKQH6DSYNIXMFWWARW5CAUQXGYQ5V6AN7TACMKLDN2AOSVZ6";
+pub const TESTNET_PRIVATE_VERIFIER: &str = "CBHYPQULQZ6X2EHSDILVT72L3WXDF6Y4MHX7DM4FT66UF7JI65XW3GRD";
 
 /// SHA-256 of the verification key of the note circuit at the depth wallets
 /// prove at. A verifier for these contracts must hold this key;

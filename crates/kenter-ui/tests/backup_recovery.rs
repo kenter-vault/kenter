@@ -599,7 +599,7 @@ async fn a_private_wallets_file_restores_its_notes_and_its_kind() {
 
     let (creds, key, fingerprint) = install(&old.join("vault.json"), b"pass");
     let mut store = FileStore::open(&old.join("wallet"), creds).unwrap();
-    let c = "CAVDCCFOFALUWNQMWNR2GIUEADZ7AVWVAAX52Y4ERX5HULVDXC63YNOD";
+    let c = "CA5WJGDJ6JMEWBE4YTFD64UQNQRBVPUQUAWUUG66OQU6C62SZDZGHDRH";
     let notes = [
         kenter_wallet::testing::private_note(2, c, 100_000_000, NoteState::Held),
         kenter_wallet::testing::private_note(3, c, 100_000_000, NoteState::Pending),
