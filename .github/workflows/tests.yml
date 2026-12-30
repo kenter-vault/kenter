@@ -1,0 +1,82 @@
+# Run the workspace test suite on a Linux runner, so the long builds do not
+# have to fit in local memory. Standard runners are free for public
+# repositories; larger runners are billed even here, so this stays on the
+# standard image.
+#
+# Hardware-bound tests are `#[ignore]`d in the sources and so do not run:
+# `on_metal` and `soundness_on_metal` want a Keycard on a PC/SC reader, and
+# `provisioning` and one `owner_keys` case want the applet's jcardsim server.
+# No runner has either. Everything else runs.
+#
+# Linux is the better host for this tree anyway: the wasm a Windows build
+# emits differs from the Linux one, and Linux builds agree with each other.
+#
+# Every action is pinned to a commit, not a tag, so a moved tag upstream
+# cannot change what runs here. The tag each commit was taken from is in
+# the comment beside it.
+name: tests
+
+on:
+  push:
+    branches: [main, noir]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch makes an older run pointless.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      # `pcsc` (stellar-keycard), `nokhwa`'s v4l backend (kenter-ui's camera
+      # input) and the winit/softbuffer X11 + Wayland stack each link a system
+      # library the runner image does not carry.
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpcsclite-dev \
+            libv4l-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev
+
+      # rustup reads rust-toolchain.toml from the tree, so the pin there is
+      # what installs. No toolchain version is repeated in this file -- one
+      # place to change it, and the contracts' constraint stays honoured.
+      - name: Toolchain
+        run: rustup show active-toolchain && cargo --version
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      # --locked: build the dependency set Cargo.lock names, and fail rather
+      # than quietly resolve a different one.
+      - name: Test
+        run: cargo test --workspace --locked
